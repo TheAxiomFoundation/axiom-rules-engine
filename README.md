@@ -212,6 +212,8 @@ without it refuses an artifact carrying the node on load. See the
 `request.json` must key atomic inputs by one of the exact owners published in
 `metadata.input_catalog`. Synthesized composition inputs use the catalog's bare
 name. Queried atomic outputs and relations still use their legal RuleSpec IDs.
+The `end` of a query's period is its last day, and an input or relation read for
+that period has to cover all of it.
 Relation tuples list entity ids in the relation's declared slot order
 (`program.relations[].slot_entities`; here `[Person, Household]`):
 
@@ -224,14 +226,14 @@ Relation tuples list entity ids in the relation's declared slot order
         "name": "us:statutes/7/2017/a#input.household_size",
         "entity": "Household",
         "entity_id": "household:1",
-        "interval": { "start": "2026-01-01", "end": "2026-02-01" },
+        "interval": { "start": "2026-01-01", "end": "2026-01-31" },
         "value": { "kind": "integer", "value": 1 }
       },
       {
         "name": "us:statutes/7/2014/e/6/A#input.snap_net_income",
         "entity": "Household",
         "entity_id": "household:1",
-        "interval": { "start": "2026-01-01", "end": "2026-02-01" },
+        "interval": { "start": "2026-01-01", "end": "2026-01-31" },
         "value": { "kind": "decimal", "value": "100" }
       }
     ],
@@ -239,7 +241,7 @@ Relation tuples list entity ids in the relation's declared slot order
       {
         "name": "us:statutes/7/2012/j#relation.member_of_household",
         "tuple": ["person:1", "household:1"],
-        "interval": { "start": "2026-01-01", "end": "2026-02-01" }
+        "interval": { "start": "2026-01-01", "end": "2026-01-31" }
       }
     ]
   },
@@ -249,7 +251,7 @@ Relation tuples list entity ids in the relation's declared slot order
       "period": {
         "period_kind": "month",
         "start": "2026-01-01",
-        "end": "2026-02-01"
+        "end": "2026-01-31"
       },
       "outputs": ["us:statutes/7/2017/a#snap_regular_month_allotment"]
     }
