@@ -54,8 +54,8 @@ impl Period {
     }
 
     /// Whether `end` is the first day after the period. A dataset can write
-    /// January as `2026-01-01..2026-01-31` or, as the README does,
-    /// `2026-01-01..2026-02-01`, which ends on the day of the month it starts on.
+    /// January as `2026-01-01..2026-01-31` or `2026-01-01..2026-02-01`, which
+    /// ends on the day of the month it starts on.
     fn end_is_the_next_start(&self) -> bool {
         match self.kind {
             PeriodKind::BenefitWeek => self.end - self.start == Duration::days(7),
