@@ -101,6 +101,7 @@ rules:
                 ]),
                 related_row_count: None,
                 input_lengths: HashMap::new(),
+                ..Default::default()
             },
         )]),
     };
