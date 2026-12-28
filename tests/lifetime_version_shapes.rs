@@ -24,7 +24,9 @@ fn compile(module: &str, entity: &str) -> Result<DenseCompiledProgram, DenseComp
     DenseCompiledProgram::from_artifact(&artifact, Some(entity))
 }
 
-fn versions(formula: &str, shape: &str) -> String {
+/// `later` is the second formula of the "multiple" shape. It answers otherwise
+/// than `formula`, so a wrong pick shows.
+fn versions(formula: &str, later: &str, shape: &str) -> String {
     let first = format!(
         "    versions:\n      - effective_from: '2026-01-01'\n        formula: {formula}\n"
     );
@@ -32,7 +34,7 @@ fn versions(formula: &str, shape: &str) -> String {
         "open" => first,
         "bounded" => format!("{first}        effective_to: '2026-12-31'\n"),
         "multiple" => {
-            format!("{first}      - effective_from: '2027-01-01'\n        formula: {formula}\n")
+            format!("{first}      - effective_from: '2027-01-01'\n        formula: {later}\n")
         }
         other => panic!("unknown version shape: {other}"),
     }
@@ -41,23 +43,29 @@ fn versions(formula: &str, shape: &str) -> String {
 fn root_module(shape: &str) -> String {
     format!(
         "format: rulespec/v1\nrules:\n  - name: dated\n    kind: derived\n    entity: Worker\n    dtype: Integer\n{}",
-        versions("sum_over_periods(1)", shape)
+        versions("sum_over_periods(1)", "sum_over_periods(2)", shape)
     )
 }
 
 fn related_module(shape: &str, judgment: bool) -> String {
-    let (dtype, formula, aggregate) = if judgment {
+    let (dtype, formula, later, aggregate) = if judgment {
         (
             "Judgment",
             "amount > 0",
+            "amount > 7",
             "count_where(member_of_household, dated)",
         )
     } else {
-        ("Integer", "amount", "sum(member_of_household.dated)")
+        (
+            "Integer",
+            "amount",
+            "amount + 1",
+            "sum(member_of_household.dated)",
+        )
     };
     format!(
         "format: rulespec/v1\nrules:\n  - name: member_of_household\n    kind: data_relation\n    data_relation:\n      arity: 2\n      arguments: [Person, Household]\n  - name: dated\n    kind: derived\n    entity: Person\n    dtype: {dtype}\n{}  - name: annual\n    kind: derived\n    entity: Household\n    dtype: Integer\n    versions:\n      - effective_from: '2000-01-01'\n        formula: {aggregate}\n  - name: lifetime\n    kind: derived\n    entity: Household\n    dtype: Integer\n    versions:\n      - effective_from: '2000-01-01'\n        formula: sum_over_periods(annual)\n",
-        versions(formula, shape)
+        versions(formula, later, shape)
     )
 }
 
@@ -98,9 +106,15 @@ fn lifetime_and_per_period_share_bounded_and_multiple_version_selection() {
         let check = |program: &DenseCompiledProgram,
                      name: &str,
                      batch: DenseBatchSpec,
-                     amount: Option<i64>| {
+                     amounts: Option<(i64, i64)>| {
             let outputs = [name.to_string()];
             for period in [year(2026), year(2027)] {
+                let after = period.start == year(2027).start;
+                let amount = match amounts {
+                    Some((_, later)) if after && shape == "multiple" => later,
+                    Some((first, _)) => first,
+                    None => 0,
+                };
                 let periods = std::slice::from_ref(&period);
                 let results = if name == "annual" {
                     [
@@ -114,7 +128,7 @@ fn lifetime_and_per_period_share_bounded_and_multiple_version_selection() {
                     ]
                 };
                 for result in results {
-                    if shape == "bounded" && period.start == year(2027).start && amount.is_some() {
+                    if shape == "bounded" && after && amounts.is_some() {
                         assert_missing(result.unwrap_err(), &period);
                     } else {
                         let DenseOutputValue::Scalar(column) = &result.unwrap().outputs[name]
@@ -123,7 +137,7 @@ fn lifetime_and_per_period_share_bounded_and_multiple_version_selection() {
                         };
                         assert_eq!(
                             column.scalar_value_at(0, &DType::Integer).as_decimal(),
-                            Some(amount.unwrap_or(0).into())
+                            Some(amount.into())
                         );
                     }
                 }
@@ -137,13 +151,13 @@ fn lifetime_and_per_period_share_bounded_and_multiple_version_selection() {
                 inputs: HashMap::new(),
                 relations: HashMap::new(),
             },
-            Some(1),
+            Some((1, 2)),
         );
         for judgment in [false, true] {
             let program = compile(&related_module(shape, judgment), "Household").unwrap();
             for name in ["annual", "lifetime"] {
-                let amount = if judgment { 1 } else { 7 };
-                check(&program, name, related_batch(true), Some(amount));
+                let amounts = if judgment { (1, 0) } else { (7, 8) };
+                check(&program, name, related_batch(true), Some(amounts));
                 check(&program, name, related_batch(false), None);
             }
         }

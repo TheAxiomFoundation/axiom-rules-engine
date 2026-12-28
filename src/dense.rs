@@ -1181,17 +1181,41 @@ fn dense_version<'a>(
 
 /// Calculation plans bind one version up front. Ordinary plans keep every
 /// dated body, even for an inlined rule reached only through a predicate.
+///
+/// `compile` recurses into the rules that a formula reads, so this function
+/// stands on the stack once for each level of a chain. It calls `compile` in
+/// one place, and what does not recurse stays in functions of its own: every
+/// further copy of `compile` would add its temporaries to each level.
+#[inline(always)]
 fn compile_formulas<E, Err: From<DenseCompileError>>(
     rule: &Derived,
     selected: Option<(usize, &crate::model::DerivedVersion)>,
     wrap: impl FnOnce(Box<Formulas<E>>) -> E,
     mut compile: impl FnMut(usize, &DerivedSemantics) -> Result<E, Err>,
 ) -> Result<E, Err> {
+    let sources = formula_sources(rule, selected)?;
+    let mut bodies = Vec::with_capacity(sources.len());
+    for (index, semantics) in sources {
+        bodies.push(compile(index, semantics)?);
+    }
+    Ok(assemble_formulas(rule, selected.is_some(), bodies, wrap))
+}
+
+/// The version a calculation plan selected, with its index.
+type SelectedFormula<'a> = Option<(usize, &'a crate::model::DerivedVersion)>;
+
+/// The formulas to compile: the one a calculation plan selected, an
+/// unversioned rule's only one, or every version's.
+#[inline(never)]
+fn formula_sources<'a>(
+    rule: &'a Derived,
+    selected: Option<(usize, &'a crate::model::DerivedVersion)>,
+) -> Result<Vec<(usize, &'a DerivedSemantics)>, DenseCompileError> {
     let Some(first) = rule.versions.first() else {
-        return compile(0, &rule.semantics);
+        return Ok(vec![(0, &rule.semantics)]);
     };
     if let Some((index, version)) = selected {
-        return compile(index, &version.semantics);
+        return Ok(vec![(index, &version.semantics)]);
     }
     if rule
         .versions
@@ -1201,21 +1225,41 @@ fn compile_formulas<E, Err: From<DenseCompileError>>(
         return Err(DenseCompileError::Unsupported(format!(
             "scalar and judgment versions of `{}`; use generic API execution",
             rule.name
-        ))
-        .into());
+        )));
     }
-    let mut versions = Vec::with_capacity(rule.versions.len());
-    for (index, version) in rule.versions.iter().enumerate() {
-        versions.push(DatedFormula {
+    Ok(rule
+        .versions
+        .iter()
+        .map(|version| &version.semantics)
+        .enumerate()
+        .collect())
+}
+
+/// Put the dates back on the compiled `bodies` of [`formula_sources`].
+#[inline(never)]
+fn assemble_formulas<E>(
+    rule: &Derived,
+    selected: bool,
+    mut bodies: Vec<E>,
+    wrap: impl FnOnce(Box<Formulas<E>>) -> E,
+) -> E {
+    if selected || rule.versions.is_empty() {
+        return bodies.pop().expect("one formula was compiled");
+    }
+    let versions = rule
+        .versions
+        .iter()
+        .zip(bodies)
+        .map(|(version, body)| DatedFormula {
             start: version.effective_from,
             end: version.effective_to,
-            body: compile(index, &version.semantics)?,
-        });
-    }
-    Ok(wrap(Box::new(Formulas {
+            body,
+        })
+        .collect();
+    wrap(Box::new(Formulas {
         name: rule.name.clone(),
         versions,
-    })))
+    }))
 }
 
 fn named_aggregate_error(
@@ -1593,8 +1637,8 @@ impl DenseCompiledProgram {
 
     /// Compile for `entity`. With a `calculation_period`, every reached rule
     /// and parameter uses the version in force at that period's start, and
-    /// the selections are recorded; without one, the existing dense rules
-    /// for versioned formulas apply.
+    /// the selections are recorded; without one, every version of a reached
+    /// rule is compiled, and execution selects by the period it runs for.
     fn prepare(
         program: &Program,
         entity: Option<&str>,
@@ -2734,9 +2778,10 @@ struct DenseCompiler<'a> {
 /// and evaluating them recurse through the whole chain. Past this bound dense
 /// declines the program; the generic API evaluates it. The bound is a property
 /// of the program alone, so every build and host declines the same programs.
-/// It also caps the stack inlining uses: measured in a release build, a
-/// chain at the bound compiles and evaluates on a 1 MiB thread, not on
-/// 512 KiB. Debug frames are far larger.
+/// It also caps the stack inlining uses: in a release build for arm64, a chain
+/// at the bound took between 0.9 and 1.6 MiB to compile and evaluate, most
+/// when its rules are dated. Other targets can need more, and debug frames are
+/// far larger.
 pub const MAX_INLINE_DEPTH: usize = 512;
 
 /// Why compiling a rule stopped: an error, or a dependency deferred to the
@@ -3057,10 +3102,31 @@ impl<'a> DenseCompiler<'a> {
         compiled
     }
 
+    /// Compile a rule after the rules it reads. This recurses once for each
+    /// rule of a chain, so what comes before and after the formulas stands in
+    /// functions of its own, off the stack while they compile.
     fn compile_rule_formula(&mut self, name: &str) -> Compiling<usize> {
         if let Some(&index) = self.derived_index.get(name) {
             return Ok(index);
         }
+        let (derived, version) = self.start_rule(name)?;
+        let sources = formula_sources(derived, version)?;
+        let mut bodies = Vec::with_capacity(sources.len());
+        for (_, semantics) in sources {
+            match semantics {
+                DerivedSemantics::Scalar(expr) => bodies.push(CompiledSemantics::Scalar(
+                    self.compile_scalar_expr(name, expr)?,
+                )),
+                DerivedSemantics::Judgment(expr) => bodies.push(CompiledSemantics::Judgment(
+                    self.compile_judgment_expr(name, expr)?,
+                )),
+            }
+        }
+        Ok(self.finish_rule(name, derived, version.is_some(), bodies))
+    }
+
+    #[inline(never)]
+    fn start_rule(&mut self, name: &str) -> Compiling<(&'a Derived, SelectedFormula<'a>)> {
         if self.visiting.contains(name) {
             return Err(cyclic_dependency(name).into());
         }
@@ -3068,10 +3134,11 @@ impl<'a> DenseCompiler<'a> {
             return Err(CompileStop::Defer(name.to_string()));
         }
 
-        let derived =
-            self.program.derived.get(name).ok_or_else(|| {
-                DenseCompileError::Unsupported(format!("unknown derived `{name}`"))
-            })?;
+        let program = self.program;
+        let derived = program
+            .derived
+            .get(name)
+            .ok_or_else(|| DenseCompileError::Unsupported(format!("unknown derived `{name}`")))?;
         let version = dense_version(derived, self.calculation_period.as_ref())?;
         if self.calculation_period.is_some() {
             self.selected_versions.push(match version {
@@ -3096,21 +3163,18 @@ impl<'a> DenseCompiler<'a> {
 
         self.visiting.insert(name.to_string());
         self.related_rules.push(name.to_string());
-        let semantics = compile_formulas(
-            derived,
-            version,
-            CompiledSemantics::Versioned,
-            |_, source_semantics| -> Compiling<_> {
-                Ok(match source_semantics {
-                    DerivedSemantics::Scalar(expr) => {
-                        CompiledSemantics::Scalar(self.compile_scalar_expr(name, expr)?)
-                    }
-                    DerivedSemantics::Judgment(expr) => {
-                        CompiledSemantics::Judgment(self.compile_judgment_expr(name, expr)?)
-                    }
-                })
-            },
-        )?;
+        Ok((derived, version))
+    }
+
+    #[inline(never)]
+    fn finish_rule(
+        &mut self,
+        name: &str,
+        derived: &Derived,
+        selected: bool,
+        bodies: Vec<CompiledSemantics>,
+    ) -> usize {
+        let semantics = assemble_formulas(derived, selected, bodies, CompiledSemantics::Versioned);
         self.related_rules.pop();
         self.visiting.remove(name);
 
@@ -3123,7 +3187,7 @@ impl<'a> DenseCompiler<'a> {
             rounding: derived.rounding,
         });
         self.derived_index.insert(name.to_string(), index);
-        Ok(index)
+        index
     }
 
     /// Run `compile`, which inlines `rule`'s formula, with `rule` on the

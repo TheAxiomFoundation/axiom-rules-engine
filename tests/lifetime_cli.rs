@@ -423,8 +423,9 @@ rules:
     assert!(error.to_string().contains("relation context"));
 
     let original = artifact("sum_over_periods(amount)", "Money");
-    let mut program = original.program.clone();
-    let mut later = program.derived[0].versions[0].clone();
+    // The earlier version answers twice as much, so a wrong pick shows.
+    let mut program = artifact("sum_over_periods(amount) * 2", "Money").program;
+    let mut later = original.program.derived[0].versions[0].clone();
     later.effective_from = "2002-01-01".parse().unwrap();
     program.derived[0].versions[0].effective_to = Some("2001-12-31".parse().unwrap());
     program.derived[0].versions.push(later);
