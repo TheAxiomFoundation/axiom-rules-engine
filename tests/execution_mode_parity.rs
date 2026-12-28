@@ -1211,8 +1211,8 @@ struct Cx<'a> {
     person: &'a [(String, RuleTag)],
     /// The rules of `earlier` that aggregate nothing, themselves or through
     /// the rules they read. [`LINKED`] `where` clauses and summed values read
-    /// only these: dense inlines them on the linked rows, and declines a
-    /// nested aggregate there.
+    /// only these because the batches in this harness supply no inner
+    /// relation rows for the linked households.
     plain: &'a [(String, RuleTag)],
     /// Rewrite every lazy construct so explain evaluates all of its operands
     /// (used only to measure how often a case hides an error in a dead branch).

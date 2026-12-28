@@ -15,7 +15,8 @@
 //! * the three requests that reproduced #206 answer in both modes;
 //! * a hand-built cyclic program is an error, not an overflow or a hang;
 //! * dense declines, as a compile error, a relation aggregation that inlines
-//!   rules deeper than `dense::MAX_INLINE_DEPTH`, and compiles one at it.
+//!   rules deeper than `dense::MAX_INLINE_DEPTH`, and compiles one at it, in a
+//!   release build on a 3 MiB thread.
 //!
 //! `tests/execution_mode_parity.rs` checks the general property: on random
 //! programs, deferral at every rule reference changes no response, trace or
@@ -511,7 +512,11 @@ fn inlined_chain(n: usize) -> Value {
 }
 
 fn dense_inlined_chain(n: usize) -> Result<String, String> {
-    let spec: ProgramSpec = serde_json::from_value(inlined_chain(n)).expect("program deserializes");
+    dense_inlined(inlined_chain(n), "members_ok")
+}
+
+fn dense_inlined(spec: Value, output: &str) -> Result<String, String> {
+    let spec: ProgramSpec = serde_json::from_value(spec).expect("program deserializes");
     let program = spec.to_program().expect("program converts");
     let dense = DenseCompiledProgram::from_program(&program, Some("Household"))
         .map_err(|error| error.to_string())?;
@@ -533,9 +538,9 @@ fn dense_inlined_chain(n: usize) -> Result<String, String> {
         )]),
     };
     let result = dense
-        .execute(&model_period(), batch, &["members_ok".to_string()])
+        .execute(&model_period(), batch, &[output.to_string()])
         .map_err(|error| error.to_string())?;
-    Ok(format!("{:?}", result.outputs["members_ok"]))
+    Ok(format!("{:?}", result.outputs[output]))
 }
 
 /// Dense inlines the rules a relation aggregation reads, and inlined rules have
@@ -591,6 +596,44 @@ fn dense_declines_a_relation_aggregation_that_inlines_past_its_bound() {
             });
         }
     });
+}
+
+/// The stack that a chain at the bound takes: a sum whose value is a chain of
+/// person rules, `p0 = p1`, ..., the last one a literal, compiles and evaluates
+/// in a release build on 3 MiB. It needed 1.1 MiB on arm64 and 1.9 MiB on x86-64
+/// Linux. Dated or rounded rules take more. Debug frames are far larger, so a debug
+/// build checks only the answer.
+#[test]
+fn dense_inlines_a_plain_chain_at_its_bound_on_a_small_stack() {
+    let deepest = MAX_INLINE_DEPTH - 2;
+    let person = |index: usize, value| {
+        let name = format!("p{index}");
+        rule(&name, "Person", "integer", "scalar", value)
+    };
+    let mut rules = vec![household(
+        "total",
+        "integer",
+        json!({
+            "kind": "sum_related", "relation": "member_of_household",
+            "current_slot": 1, "related_slot": 0, "value": derived("p0"),
+        }),
+    )];
+    rules.extend((0..deepest).map(|index| person(index, derived(&format!("p{}", index + 1)))));
+    rules.push(person(deepest, int(3)));
+    let spec = json!({
+        "relations": [{
+            "name": "member_of_household", "arity": 2,
+            "slot_entities": ["Person", "Household"],
+        }],
+        "derived": rules,
+    });
+    let bytes = if cfg!(debug_assertions) {
+        256 * MIB
+    } else {
+        3 * MIB
+    };
+    let answer = on_stack(bytes, move || dense_inlined(spec, "total"));
+    assert_eq!(answer, Ok("Scalar(Decimal([6]))".to_string()));
 }
 
 /// Lifetime execution recurses in two places: through the rules a reduction's

@@ -485,6 +485,8 @@ pub struct DenseRelationKey {
 
 #[derive(Clone, Debug)]
 pub struct DenseRelationSchema {
+    /// Base batch whose related rows own this relation, or None for root owners.
+    pub nested_in: Option<DenseRelationKey>,
     pub key: DenseRelationKey,
     pub related_inputs: Vec<String>,
     current_entity: Option<String>,
@@ -493,11 +495,16 @@ pub struct DenseRelationSchema {
     filter: Option<CompiledRelatedJudgmentExpr>,
 }
 
-/// One relation's rows for a batch: root row `r`'s related rows are
+/// One relation's rows for a batch: owner row `r`'s related rows are
 /// `offsets[r]..offsets[r + 1]` of every related column.
 #[derive(Clone, Debug, Default)]
 pub struct DenseRelationBatchSpec {
-    /// `row_count + 1` non-decreasing boundaries starting at 0. The last is the
+    /// Inner batches keyed by base relation. Their owners are these related
+    /// rows in batch order, before filtering. Repeat a shared member and its
+    /// inner rows for every occurrence. Offsets cannot detect a wrong order
+    /// or confirm the outer row count.
+    pub nested: HashMap<DenseRelationKey, DenseRelationBatchSpec>,
+    /// `owner_count + 1` non-decreasing boundaries starting at 0. The last is the
     /// relation's related row count.
     pub offsets: Vec<usize>,
     /// Related columns by input name, one value per related row, whether or
@@ -508,8 +515,8 @@ pub struct DenseRelationBatchSpec {
     /// no related column is supplied (a `len` over the relation, or a filter
     /// that reads only the current entity), because nothing else confirms the
     /// offsets. It is the caller's assertion, not a check: count the related
-    /// rows the offsets index, one per root and member pair (a related entity
-    /// two roots share counts twice), independently of the offsets, rather
+    /// rows the offsets index, one per owner and member pair (a related entity
+    /// two owners share counts twice), independently of the offsets, rather
     /// than copying the last offset.
     pub related_row_count: Option<usize>,
     /// Related columns supplied by length alone, without their values. Each
@@ -577,7 +584,7 @@ struct DenseRelationBatch {
     /// Shared, like `owners`, without copying the caller's `Vec`.
     offsets: Rc<Vec<usize>>,
     related_count: usize,
-    /// The root row that owns each related row. Sharing the Vec preserves its
+    /// The immediate owner of each related row. Sharing the Vec preserves its
     /// allocation without copying the rows into an Rc slice.
     owners: Rc<Vec<usize>>,
     /// This schema's `related_inputs`, index-aligned. `None` is a column the
@@ -588,6 +595,7 @@ struct DenseRelationBatch {
 
 /// A relation key's batch, bound once for every schema keyed to it.
 struct BoundRelationKey {
+    nested: HashMap<DenseRelationKey, DenseRelationBatchSpec>,
     offsets: Rc<Vec<usize>>,
     related_count: usize,
     owners: Rc<Vec<usize>>,
@@ -900,6 +908,12 @@ enum CompiledScalarExpr {
 
 #[derive(Clone, Debug)]
 enum CompiledRelatedScalarExpr {
+    /// A count when no summed value is supplied.
+    Aggregate {
+        relation: usize,
+        value: Option<Box<CompiledRelatedScalarExpr>>,
+        predicate: Option<Box<CompiledRelatedJudgmentExpr>>,
+    },
     Literal(DenseLiteral),
     Input(usize),
     InputOrElse {
@@ -2257,7 +2271,7 @@ impl DenseCompiledProgram {
     ///
     /// - `row_count` is at most [`MAX_DENSE_ROWS`], and every supplied root
     ///   column has that length.
-    /// - Each relation's offsets hold `row_count + 1` non-decreasing entries
+    /// - Each relation's offsets hold `owner_count + 1` non-decreasing entries
     ///   starting at 0; the last is its related row count, which a stated
     ///   `related_row_count` must equal and each read column must have.
     /// - A nonzero related count is confirmed by a supplied related column of
@@ -2296,10 +2310,26 @@ impl DenseCompiledProgram {
         // key's related count never change, so checking a shared column again
         // for a later schema reports nothing new; the first error is the one a
         // per-schema binding reports.
-        let mut related_counts: HashMap<&DenseRelationKey, usize> = HashMap::new();
-        let mut key_order = Vec::new();
+        let mut related_counts = HashMap::new();
+        let mut key_order = row_buffer(self.relations.len())?;
         for relation in &self.relations {
-            let relation_batch = batch.relations.get(&relation.key).ok_or_else(|| {
+            let key = (relation.nested_in.as_ref(), &relation.key);
+            // The outer schema always precedes the inner schema, even when
+            // its base batch was introduced by a derived relation.
+            let (batches, owners) = match key.0 {
+                None => (&batch.relations, row_count),
+                Some(outer) => (
+                    &batch.relations[outer].nested,
+                    related_counts[&(None, outer)],
+                ),
+            };
+            let relation_batch = batches.get(&relation.key).ok_or_else(|| {
+                if let Some(outer) = key.0 {
+                    return EvalError::UnknownRelation(format!(
+                        "{} nested in {}",
+                        relation.key.name, outer.name
+                    ));
+                }
                 EvalError::UnknownRelation(format!(
                     "{}::{}/{}/{}",
                     relation.key.name,
@@ -2308,13 +2338,12 @@ impl DenseCompiledProgram {
                     self.root_entity
                 ))
             })?;
-            let related_count = match related_counts.get(&relation.key) {
+            let related_count = match related_counts.get(&key) {
                 Some(&related_count) => related_count,
                 None => {
-                    let related_count =
-                        Self::check_offsets(&relation.key, relation_batch, row_count)?;
-                    related_counts.insert(&relation.key, related_count);
-                    key_order.push(&relation.key);
+                    let related_count = Self::check_offsets(key, relation_batch, owners)?;
+                    related_counts.insert(key, related_count);
+                    key_order.push(key);
                     related_count
                 }
             };
@@ -2324,15 +2353,16 @@ impl DenseCompiledProgram {
                 {
                     return Err(related_length_mismatch(
                         input,
-                        &relation.key.name,
+                        key,
                         column.len(),
                         related_count,
                     ));
                 }
             }
         }
-        for &key in &key_order {
-            Self::confirm_related_count(key, &batch.relations[key], related_counts[key])?;
+        for path @ (outer, key) in key_order.iter().copied() {
+            let batches = outer.map_or(&batch.relations, |parent| &batch.relations[parent].nested);
+            Self::confirm_related_count(path, &batches[key], related_counts[&path])?;
         }
 
         // The batch is valid. An absent input column is a missing input on
@@ -2349,21 +2379,27 @@ impl DenseCompiledProgram {
         // A key's owners are built once and every schema keyed to it shares
         // them, its offsets and its columns; a column is wrapped for sharing
         // when a schema first reads it.
-        let mut bound_keys: HashMap<&DenseRelationKey, BoundRelationKey> = HashMap::new();
-        for &key in &key_order {
-            let relation_batch = batch
-                .relations
-                .remove(key)
-                .expect("every key was checked above");
+        let mut bound_keys: HashMap<_, BoundRelationKey> = HashMap::new();
+        for path @ (outer, key) in key_order {
+            let batches = match outer {
+                None => &mut batch.relations,
+                Some(parent) => {
+                    &mut bound_keys
+                        .get_mut(&(None, parent))
+                        .expect("outer bound first")
+                        .nested
+                }
+            };
+            let relation_batch = batches.remove(key).expect("every key was checked above");
             bound_keys.insert(
-                key,
-                Self::bind_relation_key(key, relation_batch, related_counts[key])?,
+                path,
+                Self::bind_relation_key(path, relation_batch, related_counts[&path])?,
             );
         }
         let mut bound_relations = Vec::with_capacity(self.relations.len());
         for relation in &self.relations {
             let key = bound_keys
-                .get_mut(&relation.key)
+                .get_mut(&(relation.nested_in.as_ref(), &relation.key))
                 .expect("every key was bound above");
             let inputs = relation
                 .related_inputs
@@ -2395,46 +2431,61 @@ impl DenseCompiledProgram {
 
     /// Check a key's offsets and stated count, returning its related count.
     fn check_offsets(
-        key: &DenseRelationKey,
+        path: RelationPath,
         relation_batch: &DenseRelationBatchSpec,
-        row_count: usize,
+        owner_count: usize,
     ) -> Result<usize, EvalError> {
-        let name = &key.name;
         let offsets = &relation_batch.offsets;
-        // `bind_batch` bounds `row_count` by `MAX_DENSE_ROWS`, so this cannot
-        // overflow; it is checked rather than left to wrap to zero.
-        let expected = row_count.checked_add(1).ok_or_else(|| {
-            EvalError::TypeMismatch(format!(
-                "dense batch row_count {row_count} leaves no room for relation `{name}`'s offsets, which need row_count + 1 entries"
-            ))
+        // An outer count may still be unconfirmed when checking an inner
+        // relation. Check the addition before indexing its offsets.
+        let expected = owner_count.checked_add(1).ok_or_else(|| {
+            EvalError::TypeMismatch(match path {
+                (None, key) => format!(
+                    "dense batch row_count {owner_count} leaves no room for relation `{}`'s offsets, which need row_count + 1 entries",
+                    key.name
+                ),
+                (Some(outer), key) => format!(
+                    "dense relation `{}` claims {owner_count} related rows, which leaves no room for the offsets of `{}` nested in it",
+                    outer.name, key.name
+                ),
+            })
         })?;
         if offsets.len() != expected {
             return Err(EvalError::TypeMismatch(format!(
-                "dense relation `{name}` offsets must have length {expected} (row_count + 1) but has {}",
+                "dense relation {} offsets must have length {expected} ({} + 1) but has {}",
+                relation_label(path),
+                if path.0.is_none() {
+                    "row_count"
+                } else {
+                    "owner rows"
+                },
                 offsets.len()
             )));
         }
         // `expected` is at least 1, so the offsets are non-empty from here on.
         if offsets[0] != 0 {
             return Err(EvalError::TypeMismatch(format!(
-                "dense relation `{name}` offsets must start at 0 but starts at {}",
+                "dense relation {} offsets must start at 0 but starts at {}",
+                relation_label(path),
                 offsets[0]
             )));
         }
         if let Some(index) = offsets.windows(2).position(|pair| pair[0] > pair[1]) {
             return Err(EvalError::TypeMismatch(format!(
-                "dense relation `{name}` offsets must be non-decreasing, but offsets[{index}] = {} is greater than offsets[{}] = {}",
+                "dense relation {} offsets must be non-decreasing, but offsets[{index}] = {} is greater than offsets[{}] = {}",
+                relation_label(path),
                 offsets[index],
                 index + 1,
                 offsets[index + 1]
             )));
         }
-        let related_count = offsets[row_count];
+        let related_count = offsets[owner_count];
         if let Some(stated) = relation_batch.related_row_count
             && stated != related_count
         {
             return Err(EvalError::TypeMismatch(format!(
-                "dense relation `{name}` offsets end at {related_count} but related_row_count is {stated}"
+                "dense relation {} offsets end at {related_count} but related_row_count is {stated}",
+                relation_label(path)
             )));
         }
         Ok(related_count)
@@ -2447,11 +2498,10 @@ impl DenseCompiledProgram {
     /// Every column the schemas read was length-checked already, so any
     /// supplied column that disagrees here is one no schema reads.
     fn confirm_related_count(
-        key: &DenseRelationKey,
+        path: RelationPath,
         relation_batch: &DenseRelationBatchSpec,
         related_count: usize,
     ) -> Result<(), EvalError> {
-        let name = &key.name;
         // Every supplied column's length: the columns with values, then the
         // ones supplied by length alone.
         let lengths = || {
@@ -2474,17 +2524,20 @@ impl DenseCompiledProgram {
             || lengths().any(|(_, length)| length == related_count);
         if !confirmed && disagreeing.is_none() {
             return Err(EvalError::TypeMismatch(format!(
-                "dense relation `{name}` offsets end at {related_count}, but no related column was supplied to confirm {related_count} related rows; supply the relation's related columns or set related_row_count to the number of related rows the offsets index (one per root and member pair)"
+                "dense relation {} offsets end at {related_count}, but no related column was supplied to confirm {related_count} related rows; supply the relation's related columns or set related_row_count to the number of related rows the offsets index (one per {} and member pair)",
+                relation_label(path),
+                if path.0.is_none() { "root" } else { "owner" }
             )));
         }
         if confirmed && related_count > MAX_DENSE_ROWS {
             return Err(EvalError::TypeMismatch(format!(
-                "dense relation `{name}` claims {related_count} related rows, more than the {MAX_DENSE_ROWS} a dense batch can hold"
+                "dense relation {} claims {related_count} related rows, more than the {MAX_DENSE_ROWS} a dense batch can hold",
+                relation_label(path)
             )));
         }
         // A supplied column that disagrees confirms nothing and is malformed.
         if let Some((input, length)) = disagreeing {
-            return Err(related_length_mismatch(input, name, length, related_count));
+            return Err(related_length_mismatch(input, path, length, related_count));
         }
         Ok(())
     }
@@ -2494,7 +2547,7 @@ impl DenseCompiledProgram {
     /// allocator reports as failed is an error rather than an abort. A
     /// reservation that succeeds says nothing about later allocations.
     fn bind_relation_key(
-        key: &DenseRelationKey,
+        path: RelationPath,
         relation_batch: DenseRelationBatchSpec,
         related_count: usize,
     ) -> Result<BoundRelationKey, EvalError> {
@@ -2502,14 +2555,15 @@ impl DenseCompiledProgram {
         let mut owners = Vec::new();
         owners.try_reserve_exact(related_count).map_err(|_| {
             EvalError::TypeMismatch(format!(
-                "dense relation `{}` claims {related_count} related rows, more than this process can allocate",
-                key.name
+                "dense relation {} claims {related_count} related rows, more than this process can allocate",
+                relation_label(path)
             ))
         })?;
         for (row, pair) in offsets.windows(2).enumerate() {
             owners.extend(std::iter::repeat_n(row, pair[1] - pair[0]));
         }
         Ok(BoundRelationKey {
+            nested: relation_batch.nested,
             offsets: Rc::new(offsets),
             related_count,
             owners: Rc::new(owners),
@@ -2532,14 +2586,28 @@ fn first_by_name<'a>(
         .min_by_key(|(name, _)| *name)
 }
 
+/// A relation's place in a batch: the outer batch that holds it, if any, and
+/// its own key.
+type RelationPath<'a> = (Option<&'a DenseRelationKey>, &'a DenseRelationKey);
+
+/// A relation as the errors about its batch name it. An inner relation names
+/// its outer one, because several outer batches can hold the same relation.
+fn relation_label((outer, key): RelationPath) -> String {
+    match outer {
+        None => format!("`{}`", key.name),
+        Some(outer) => format!("`{}` nested in `{}`", key.name, outer.name),
+    }
+}
+
 fn related_length_mismatch(
     input: &str,
-    relation: &str,
+    path: RelationPath,
     length: usize,
     related_count: usize,
 ) -> EvalError {
     EvalError::TypeMismatch(format!(
-        "dense relation input `{input}` for `{relation}` has length {length} but related row count is {related_count}"
+        "dense relation input `{input}` for {} has length {length} but related row count is {related_count}",
+        relation_label(path)
     ))
 }
 
@@ -2698,7 +2766,7 @@ struct DenseCompiler<'a> {
     root_inputs: Vec<String>,
     root_input_index: HashMap<String, usize>,
     relations: Vec<DenseRelationSchema>,
-    relation_index: HashMap<DenseRelationKey, usize>,
+    relation_index: HashMap<(Option<DenseRelationKey>, DenseRelationKey), usize>,
     relation_input_index: HashMap<(usize, String), usize>,
     parameters: Vec<CompiledParameter>,
     interval_tables: Vec<IntervalTable>,
@@ -2778,10 +2846,11 @@ struct DenseCompiler<'a> {
 /// and evaluating them recurse through the whole chain. Past this bound dense
 /// declines the program; the generic API evaluates it. The bound is a property
 /// of the program alone, so every build and host declines the same programs.
-/// It also caps the stack inlining uses: in a release build for arm64, a chain
-/// at the bound took between 0.9 and 1.6 MiB to compile and evaluate, most
-/// when its rules are dated. Other targets can need more, and debug frames are
-/// far larger.
+/// It also caps the stack inlining uses: in a release build for arm64, measured
+/// chains at the bound needed between 0.7 and 2.1 MiB to compile and evaluate,
+/// most when their rules are dated and round. Other targets need more: a plain
+/// chain took 1.1 MiB there and 1.9 MiB on x86-64 Linux. Debug frames are far
+/// larger.
 pub const MAX_INLINE_DEPTH: usize = 512;
 
 /// Why compiling a rule stopped: an error, or a dependency deferred to the
@@ -3779,6 +3848,9 @@ impl<'a> DenseCompiler<'a> {
         }
     }
 
+    // Kept out of `compile_related_predicate_node`, which every level of
+    // a chain of inlined rules repeats: its frame sets the stack compiling takes.
+    #[inline(never)]
     fn compile_related_predicate(
         &mut self,
         relation_index: usize,
@@ -3922,6 +3994,9 @@ impl<'a> DenseCompiler<'a> {
         }
     }
 
+    // Kept out of `compile_related_scalar_node`, which every level of
+    // a chain of inlined rules repeats: its frame sets the stack compiling takes.
+    #[inline(never)]
     fn compile_related_scalar(
         &mut self,
         relation_index: usize,
@@ -4125,6 +4200,40 @@ impl<'a> DenseCompiler<'a> {
             ScalarExpr::NoMatch { .. } => Err(DenseCompileError::Unsupported(
                 NO_MATCH_OUTSIDE_IF.to_string(),
             )),
+            ScalarExpr::CountRelated {
+                relation,
+                current_slot,
+                related_slot,
+                where_clause,
+            }
+            | ScalarExpr::SumRelated {
+                relation,
+                current_slot,
+                related_slot,
+                where_clause,
+                ..
+            } if self.membership_scope.is_none()
+                && self.relations[relation_index].nested_in.is_none() =>
+            {
+                let outer = self.relations[relation_index].key.clone();
+                let inner =
+                    self.relation_for(Some(outer), relation, *current_slot, *related_slot)?;
+                let value = match expr {
+                    ScalarExpr::SumRelated { value, .. } => {
+                        Some(Box::new(self.compile_related_value(inner, value)?))
+                    }
+                    _ => None,
+                };
+                let predicate = where_clause
+                    .as_deref()
+                    .map(|filter| self.compile_related_predicate(inner, filter).map(Box::new))
+                    .transpose()?;
+                Ok(CompiledRelatedScalarExpr::Aggregate {
+                    relation: inner,
+                    value,
+                    predicate,
+                })
+            }
             ScalarExpr::OnlyRelated { relation, .. }
             | ScalarExpr::CountRelated { relation, .. }
             | ScalarExpr::SumRelated { relation, .. } => {
@@ -4482,12 +4591,25 @@ impl<'a> DenseCompiler<'a> {
         current_slot: usize,
         related_slot: usize,
     ) -> Result<usize, DenseCompileError> {
+        self.relation_for(None, name, current_slot, related_slot)
+    }
+
+    fn relation_for(
+        &mut self,
+        nested_in: Option<DenseRelationKey>,
+        name: &str,
+        current_slot: usize,
+        related_slot: usize,
+    ) -> Result<usize, DenseCompileError> {
         let lookup_key = DenseRelationKey {
             name: name.to_string(),
             current_slot,
             related_slot,
         };
-        if let Some(&index) = self.relation_index.get(&lookup_key) {
+        if let Some(&index) = self
+            .relation_index
+            .get(&(nested_in.clone(), lookup_key.clone()))
+        {
             return Ok(index);
         }
         let program = self.program;
@@ -4499,15 +4621,22 @@ impl<'a> DenseCompiler<'a> {
             let index = self.relations.len();
             self.relations.push(DenseRelationSchema {
                 key: lookup_key.clone(),
+                nested_in: nested_in.clone(),
                 related_inputs: Vec::new(),
                 current_entity: None,
                 related_entity: None,
                 parent_relation: None,
                 filter: None,
             });
-            self.relation_index.insert(lookup_key, index);
+            self.relation_index.insert((nested_in, lookup_key), index);
             return Ok(index);
         };
+
+        if nested_in.is_some() {
+            return Err(DenseCompileError::Unsupported(format!(
+                "aggregation over derived relation `{name}` nested inside a related expression"
+            )));
+        }
 
         // Down the chain of source relations, collect the derived links not
         // compiled yet, with a loop rather than one call per link. A link's
@@ -4536,7 +4665,7 @@ impl<'a> DenseCompiler<'a> {
                 current_slot: derivation.current_slot,
                 related_slot: derivation.related_slot,
             };
-            if let Some(&index) = self.relation_index.get(&source_key) {
+            if let Some(&index) = self.relation_index.get(&(None, source_key.clone())) {
                 parent = Some(index);
                 break;
             }
@@ -4563,6 +4692,7 @@ impl<'a> DenseCompiler<'a> {
             let index = self.relations.len();
             self.relations.push(DenseRelationSchema {
                 key,
+                nested_in: None,
                 related_inputs: Vec::new(),
                 current_entity: derivation
                     .slot_entities
@@ -4576,7 +4706,7 @@ impl<'a> DenseCompiler<'a> {
                 filter: None,
             });
             let scope = self.membership_scope.replace(lookup_key.name.clone());
-            self.relation_index.insert(lookup_key, index);
+            self.relation_index.insert((None, lookup_key), index);
             // The predicate is compiled once per relation, so a `match` in
             // it is named by whichever rule evaluates the relation.
             self.related_rules.push(String::new());
@@ -6061,7 +6191,7 @@ impl<'a, N: DenseNum> DenseExecutor<'a, N> {
         }
     }
 
-    /// Related rows owned by the root rows of `mask`.
+    /// Related rows owned by the rows of `mask`.
     fn related_rows_of(&self, relation: usize, mask: &RowMask) -> Result<RowMask, EvalError> {
         let batch = &self.batch.relations[relation];
         if mask.is_all() {
@@ -6090,7 +6220,7 @@ impl<'a, N: DenseNum> DenseExecutor<'a, N> {
         Ok(RowMask::from_bits(bits))
     }
 
-    /// Related-row errors lifted to the root rows that own them. A root row
+    /// Related-row errors lifted one level. Each immediate owner
     /// takes its first failing related row's error.
     fn lift_errors(&self, relation: usize, related_errors: &RowErrors) -> RowErrors {
         let owners = &self.batch.relations[relation].owners;
@@ -6121,7 +6251,7 @@ impl<'a, N: DenseNum> DenseExecutor<'a, N> {
         errors
     }
 
-    /// Drop the related rows whose root row already failed: the reference
+    /// Drop the related rows whose owner already failed: the reference
     /// evaluation of that row stopped there.
     fn without_failed_roots(
         &self,
@@ -6136,7 +6266,7 @@ impl<'a, N: DenseNum> DenseExecutor<'a, N> {
         related.filter(|related| !root_errors.contains(owners[related]))
     }
 
-    /// The members of `relation` among `candidates`, and the root-row errors
+    /// The members of `relation` among `candidates`, and the owner errors
     /// found resolving them. A derived relation's parent is resolved first,
     /// then its own filter runs on the parent's members. The chain of parents
     /// is walked by a loop, deepest link first, and stops early at a link
@@ -6192,7 +6322,7 @@ impl<'a, N: DenseNum> DenseExecutor<'a, N> {
 
     /// Members of `relation` owned by the rows of `mask` that pass the
     /// `where` clause. Returns them, the where clause's related-row errors
-    /// and the membership stage's root-row errors.
+    /// and the membership stage's owner errors.
     fn filtered_members(
         &mut self,
         relation: usize,
@@ -6277,7 +6407,7 @@ impl<'a, N: DenseNum> DenseExecutor<'a, N> {
             self.filtered_members(relation, predicate, mask)?;
         errors.absorb(self.lift_errors(relation, &where_errors));
         let owners = &self.batch.relations[relation].owners;
-        let mut counts = filled_rows(self.batch.row_count, 0_usize)?;
+        let mut counts = filled_rows(mask.len(), 0_usize)?;
         for related in members.rows() {
             counts[owners[related]] += 1;
         }
@@ -6316,11 +6446,11 @@ impl<'a, N: DenseNum> DenseExecutor<'a, N> {
         related_errors.absorb(value_errors);
         let numbers = numeric_values::<N>(&values, &live, &mut related_errors)?;
         let live = live.without(&related_errors)?;
-        // A member may be a fraction, so each root adds its members up as
+        // A member may be a fraction, so each owner adds its members up as
         // explain does.
         if let Some(amounts) = numbers.with_fractions() {
             let offsets = &self.batch.relations[relation].offsets;
-            let mut totals = ExactColumn::filled(self.batch.row_count, Decimal::ZERO)?;
+            let mut totals = ExactColumn::filled(mask.len(), Decimal::ZERO)?;
             for row in mask.without(&errors)?.rows() {
                 let members = offsets[row]..offsets[row + 1];
                 match exact_related_total(amounts, members, &live, &related_errors) {
@@ -6330,13 +6460,13 @@ impl<'a, N: DenseNum> DenseExecutor<'a, N> {
             }
             return Ok((Number::into_column(totals), errors));
         }
-        // Among decimals, explain stops a root at its first member whose
+        // Among decimals, explain stops an owner at its first member whose
         // `where` clause or value fails, or whose addition overflows,
         // whichever comes first; relation-filter errors (already in `errors`)
         // come before all of them. So walk the live and failed members
         // together in batch order.
         let owners = &self.batch.relations[relation].owners;
-        let mut totals = N::Rows::filled(self.batch.row_count, &N::ZERO)?;
+        let mut totals = N::Rows::filled(mask.len(), &N::ZERO)?;
         let mut stopped = RowErrors::new();
         let mut failures = related_errors.iter().peekable();
         for related in live.rows() {
@@ -6616,6 +6746,14 @@ impl<'a, N: DenseNum> DenseExecutor<'a, N> {
     ) -> Flow<DenseEval> {
         let length = self.batch.relations[relation].related_count;
         match expr {
+            CompiledRelatedScalarExpr::Aggregate {
+                relation: inner,
+                value,
+                predicate,
+            } => match value {
+                Some(value) => self.eval_sum_related(*inner, value, predicate.as_deref(), mask),
+                None => self.eval_count_related(*inner, predicate.as_deref(), mask),
+            },
             CompiledRelatedScalarExpr::Versioned(rule) => {
                 let (value, live, missing) =
                     rule.select(self.program.law_period(self.period), mask);

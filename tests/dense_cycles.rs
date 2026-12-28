@@ -269,8 +269,8 @@ fn a_root_rule_read_back_by_its_own_where_clause_is_refused() {
 
 #[test]
 fn a_root_rule_read_directly_by_its_own_where_clause_is_refused() {
-    // The `where` clause hands `busy` to the current-entity compiler, which
-    // would inline its formula and only then refuse the nested `count`.
+    // The `where` clause reaches `busy` again on a related household.
+    // The compiler detects the cycle before inlining its nested `count`.
     let spec = program(
         vec![household_link_relation()],
         vec![judgment(

@@ -352,6 +352,7 @@ fn core_refuses_float_unknown_inputs_and_relation_batches() {
             inputs: HashMap::new(),
             related_row_count: None,
             input_lengths: HashMap::new(),
+            ..Default::default()
         },
     );
     assert!(

@@ -34,6 +34,8 @@ struct RelationSchemaHandle {
     related_slot: usize,
     #[pyo3(get)]
     related_inputs: Vec<String>,
+    #[pyo3(get)]
+    nested_in: Option<String>,
 }
 
 impl From<&DenseRelationSchema> for RelationSchemaHandle {
@@ -44,6 +46,7 @@ impl From<&DenseRelationSchema> for RelationSchemaHandle {
             current_slot: schema.key.current_slot,
             related_slot: schema.key.related_slot,
             related_inputs: schema.related_inputs.clone(),
+            nested_in: schema.nested_in.as_ref().map(relation_key),
         }
     }
 }
@@ -207,9 +210,9 @@ impl CompiledDenseProgramHandle {
     }
 
     /// `row_count` states how many root rows the batch has. It must agree with
-    /// every supplied root column and with the relations' offsets. Without it,
+    /// every supplied root column and with the top-level relations' offsets. Without it,
     /// the first supplied root input column gives the count, else the first
-    /// relation's offsets; when neither does, the call raises.
+    /// top-level relation's offsets; when neither does, the call raises.
     #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (period_kind, start, end, inputs, relations=None, outputs=None, *, row_count=None, pins=None))]
     fn execute<'py>(
@@ -648,8 +651,8 @@ impl BatchSite {
 /// Build the engine's batch from Python columns. The batch's row count is
 /// `stated_row_count` when the caller states one; otherwise the length of the first
 /// supplied root input column, in the program's order; otherwise one less
-/// than the length of the first relation's offsets. The engine checks a
-/// stated count against every supplied root column and every relation's
+/// than the length of the first top-level relation's offsets. The engine checks a
+/// stated count against every supplied root column and every top-level relation's
 /// offsets, and refuses one above its `MAX_DENSE_ROWS` bound. When nothing
 /// gives a count, this raises rather than default to zero rows: a misspelt
 /// input key would otherwise return an empty result with no error.
@@ -685,38 +688,57 @@ fn build_batch(
     // each schema's batch afresh, in schema order, would raise.
     let relation_batches = relations.unwrap_or_else(|| PyDict::new(inputs.py()));
     let mut bound_relations: HashMap<
-        DenseRelationKey,
+        (Option<&DenseRelationKey>, &DenseRelationKey),
         (DenseRelationBatchSpec, Bound<'_, PyDict>),
     > = HashMap::new();
     for schema in compiled.relations() {
-        let (batch, input_dict) = match bound_relations.entry(schema.key.clone()) {
-            Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => {
-                let key = relation_key(&schema.key);
-                let value = relation_batches.get_item(&key)?.ok_or_else(|| {
-                    PyValueError::new_err(format!("missing dense relation batch `{key}`"))
-                })?;
-                let relation_dict = value.cast::<PyDict>()?;
-                let offsets = extract_index_vec(
-                    &relation_dict
-                        .get_item("offsets")?
-                        .ok_or_else(|| PyValueError::new_err("missing dense relation offsets"))?,
-                )?;
-                let raw_inputs = relation_dict
-                    .get_item("inputs")?
-                    .ok_or_else(|| PyValueError::new_err("missing dense relation inputs"))?;
-                let input_dict = raw_inputs.cast::<PyDict>()?.clone();
-                entry.insert((
-                    DenseRelationBatchSpec {
-                        offsets,
-                        inputs: HashMap::new(),
-                        related_row_count: extract_related_row_count(relation_dict)?,
-                        input_lengths: HashMap::new(),
-                    },
-                    input_dict,
-                ))
-            }
-        };
+        let (batch, input_dict) =
+            match bound_relations.entry((schema.nested_in.as_ref(), &schema.key)) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => {
+                    let key = relation_key(&schema.key);
+                    let value = if let Some(owner) = &schema.nested_in {
+                        let outer_key = relation_key(owner);
+                        let missing = || {
+                            PyValueError::new_err(format!(
+                                "missing dense relation batch `{key}` nested in `{outer_key}`"
+                            ))
+                        };
+                        let outer = relation_batches.get_item(&outer_key)?.ok_or_else(missing)?;
+                        let nested = outer
+                            .cast::<PyDict>()?
+                            .get_item("nested")?
+                            .filter(|item| !item.is_none())
+                            .ok_or_else(missing)?;
+                        nested
+                            .cast::<PyDict>()?
+                            .get_item(&key)?
+                            .ok_or_else(missing)?
+                    } else {
+                        relation_batches.get_item(&key)?.ok_or_else(|| {
+                            PyValueError::new_err(format!("missing dense relation batch `{key}`"))
+                        })?
+                    };
+                    let relation_dict = value.cast::<PyDict>()?;
+                    let offsets =
+                        extract_index_vec(&relation_dict.get_item("offsets")?.ok_or_else(
+                            || PyValueError::new_err("missing dense relation offsets"),
+                        )?)?;
+                    let raw_inputs = relation_dict
+                        .get_item("inputs")?
+                        .ok_or_else(|| PyValueError::new_err("missing dense relation inputs"))?;
+                    let input_dict = raw_inputs.cast::<PyDict>()?.clone();
+                    entry.insert((
+                        DenseRelationBatchSpec {
+                            offsets,
+                            inputs: HashMap::new(),
+                            related_row_count: extract_related_row_count(relation_dict)?,
+                            ..Default::default()
+                        },
+                        input_dict,
+                    ))
+                }
+            };
         // Only collect the related inputs the caller supplied. An absent one
         // is a missing input on every related row, which fails only the rows
         // whose evaluation reads it, as for root inputs.
@@ -734,10 +756,14 @@ fn build_batch(
 
     let row_count = match stated_row_count.or(first_column_len) {
         Some(row_count) => row_count,
-        // Every relation's batch was found above, so the first one's offsets
+        // Every relation's batch was found above, so the first top-level offsets
         // give a count whenever the program reads a relation.
-        None => match compiled.relations().first() {
-            Some(schema) => bound_relations[&schema.key]
+        None => match compiled
+            .relations()
+            .iter()
+            .find(|schema| schema.nested_in.is_none())
+        {
+            Some(schema) => bound_relations[&(None, &schema.key)]
                 .0
                 .offsets
                 .len()
@@ -748,7 +774,23 @@ fn build_batch(
 
     // Only the columns a schema reads are converted; the engine gets the
     // rest's lengths alone.
-    for (key, (batch, input_dict)) in bound_relations.iter_mut() {
+    // Move each inner batch into its base batch once, after collecting the
+    // inputs from all schemas. The last outer offset counts its owners.
+    for schema in compiled.relations() {
+        let Some(owner) = &schema.nested_in else {
+            continue;
+        };
+        if let Some((mut inner, inputs)) = bound_relations.remove(&(Some(owner), &schema.key)) {
+            let outer = &mut bound_relations
+                .get_mut(&(None, owner))
+                .expect("outer schema precedes inner schema")
+                .0;
+            let owner_count = outer.offsets.last().copied().unwrap_or_default();
+            forward_unread_lengths(&mut inner, &inputs, &schema.key, owner_count)?;
+            outer.nested.insert(schema.key.clone(), inner);
+        }
+    }
+    for ((_, key), (batch, input_dict)) in bound_relations.iter_mut() {
         forward_unread_lengths(batch, input_dict, key, row_count)?;
     }
 
@@ -757,7 +799,7 @@ fn build_batch(
         inputs: root_inputs,
         relations: bound_relations
             .into_iter()
-            .map(|(key, (batch, _))| (key, batch))
+            .map(|((_, key), (batch, _))| (key.clone(), batch))
             .collect(),
     })
 }
@@ -780,10 +822,10 @@ fn forward_unread_lengths(
     batch: &mut DenseRelationBatchSpec,
     input_dict: &Bound<'_, PyDict>,
     key: &DenseRelationKey,
-    row_count: usize,
+    owner_count: usize,
 ) -> PyResult<()> {
     let offsets = &batch.offsets;
-    let well_formed = row_count.checked_add(1) == Some(offsets.len())
+    let well_formed = owner_count.checked_add(1) == Some(offsets.len())
         && offsets.first() == Some(&0)
         && offsets.windows(2).all(|pair| pair[0] <= pair[1]);
     if !well_formed {

@@ -173,6 +173,7 @@ fn dense(
                 inputs: column(&[false, true, true]),
                 related_row_count: Some(3),
                 input_lengths: HashMap::new(),
+                ..Default::default()
             },
         )]),
     };

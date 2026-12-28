@@ -362,6 +362,7 @@ fn batch(program: &DenseCompiledProgram, shape: &Shape) -> DenseBatchSpec {
                 inputs: related,
                 related_row_count: shape.related_row_count,
                 input_lengths: lengths,
+                ..Default::default()
             },
         );
     }
