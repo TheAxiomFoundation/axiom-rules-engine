@@ -517,7 +517,10 @@ mod boundaries {
     #[test]
     fn inner_offsets_are_checked_against_the_number_of_people() {
         for (batch, expected) in [
-            (jobs(&[0, 1], Some(1)), "offsets must have length 3"),
+            (
+                jobs(&[0, 1], Some(1)),
+                "`jobs` nested in `members` offsets must have length 3 (owner rows + 1)",
+            ),
             (jobs(&[1, 1, 1], Some(1)), "offsets must start at 0"),
             (jobs(&[0, 2, 1], Some(1)), "offsets must be non-decreasing"),
             (
@@ -529,7 +532,7 @@ mod boundaries {
         ] {
             let err = bind(Some(2), Some(batch)).unwrap_err();
             assert!(
-                matches!(&err,EvalError::TypeMismatch(text) if text.contains("jobs") && text.contains(expected)),
+                matches!(&err,EvalError::TypeMismatch(text) if text.contains("`jobs` nested in `members`") && text.contains(expected)),
                 "{err}"
             );
         }
@@ -544,7 +547,7 @@ mod boundaries {
                 .insert(name.into(), DenseColumn::Integer(vec![1, 2]));
             let err = bind(Some(2), Some(batch)).unwrap_err();
             assert!(
-                matches!(&err,EvalError::TypeMismatch(text) if text.contains(name) && text.contains("jobs") && text.contains("length 2")),
+                matches!(&err,EvalError::TypeMismatch(text) if text.contains(name) && text.contains("`jobs` nested in `members`") && text.contains("length 2")),
                 "{err}"
             );
         }
@@ -721,6 +724,99 @@ fn inner_rule_before_commencement() {
         compare(&artifact, "TaxUnit", &data, &["B"], "total", true),
         values(&[0])
     );
+}
+
+const DATED: &str = r#"  - name: counted
+    kind: derived
+    entity: Withdrawal
+    dtype: Decimal
+    period: Month
+    versions:
+      - {effective_from: '2025-01-01', formula: old_amount}
+      - {effective_from: '2026-07-01', formula: new_amount * 2}
+  - name: used
+    kind: derived
+    entity: Person
+    dtype: Decimal
+    period: Month
+    versions:
+      - {effective_from: '2024-01-01', effective_to: '2024-12-31', formula: len(withdrawals)}
+      - {effective_from: '2025-07-01', formula: sum(withdrawals.counted)}
+"#;
+
+/// A person's rule counts their withdrawals until the end of 2024 and sums
+/// them from July 2025. The rule it sums changes in July 2026.
+#[test]
+fn versions_at_both_levels() {
+    let source = BASE.to_owned()
+        + DATED
+        + &rule("TaxUnit", "total", "Decimal", "sum(people.used)")
+            .replace("2026-01-01", "2020-01-01");
+    let artifact = CompiledProgramArtifact::from_rulespec_str(&source).unwrap();
+    for (start, end, total, reads_old_amount) in [
+        ("2024-03-01", "2024-03-31", Some([3, 2]), false),
+        ("2025-03-01", "2025-03-31", None, false),
+        ("2025-08-01", "2025-08-31", Some([7, 3]), true),
+        ("2026-08-01", "2026-08-31", Some([1500, 1400]), false),
+    ] {
+        let period = PeriodSpec {
+            kind: PeriodKindSpec::Month,
+            start: start.parse().unwrap(),
+            end: end.parse().unwrap(),
+        };
+        let mut data = DatasetSpec::default();
+        for (person, owner) in [("p", "A"), ("q", "A"), ("p", "B")] {
+            edge(&mut data, "people", person, owner);
+        }
+        for (id, person, new, old) in [("w1", "p", 300, 1), ("w2", "p", 400, 2), ("w3", "q", 50, 4)]
+        {
+            edge(&mut data, "withdrawals", id, person);
+            amount(&mut data, "Withdrawal", id, "new_amount", new);
+            amount(&mut data, "Withdrawal", id, "old_amount", old);
+        }
+        let interval = IntervalSpec {
+            start: period.start,
+            end: period.end,
+        };
+        for edge in &mut data.relations {
+            edge.interval = interval.clone();
+        }
+        for input in &mut data.inputs {
+            input.interval = interval.clone();
+        }
+        let run = |data: &DatasetSpec, roots: &[&str]| {
+            compare_in(
+                &artifact,
+                "TaxUnit",
+                data,
+                roots,
+                "total",
+                true,
+                period.clone(),
+            )
+        };
+        let mut without = data.clone();
+        without.inputs.retain(|input| input.name != "old_amount");
+        for (data, missing) in [(&data, false), (&without, reads_old_amount)] {
+            // Return C has no people, so no version is read for it.
+            assert_eq!(run(data, &["C"]), values(&[0]));
+            match total {
+                Some([a, b]) if !missing => {
+                    assert_eq!(run(data, &["A", "B", "C"]), values(&[a, b, 0]));
+                }
+                _ => {
+                    let expected = if missing {
+                        "missing old_amount"
+                    } else {
+                        "derived `used` has no formula version"
+                    };
+                    for root in ["A", "B"] {
+                        assert!(run(data, &[root]).unwrap_err().contains(expected));
+                    }
+                }
+            }
+        }
+    }
 }
 
 // Use explicit slots for person-to-person relations and for the derived

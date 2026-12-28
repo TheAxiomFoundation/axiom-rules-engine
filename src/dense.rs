@@ -2341,7 +2341,7 @@ impl DenseCompiledProgram {
             let related_count = match related_counts.get(&key) {
                 Some(&related_count) => related_count,
                 None => {
-                    let related_count = Self::check_offsets(&relation.key, relation_batch, owners)?;
+                    let related_count = Self::check_offsets(key, relation_batch, owners)?;
                     related_counts.insert(key, related_count);
                     key_order.push(key);
                     related_count
@@ -2353,7 +2353,7 @@ impl DenseCompiledProgram {
                 {
                     return Err(related_length_mismatch(
                         input,
-                        &relation.key.name,
+                        key,
                         column.len(),
                         related_count,
                     ));
@@ -2362,7 +2362,7 @@ impl DenseCompiledProgram {
         }
         for path @ (outer, key) in key_order.iter().copied() {
             let batches = outer.map_or(&batch.relations, |parent| &batch.relations[parent].nested);
-            Self::confirm_related_count(key, &batches[key], related_counts[&path])?;
+            Self::confirm_related_count(path, &batches[key], related_counts[&path])?;
         }
 
         // The batch is valid. An absent input column is a missing input on
@@ -2393,7 +2393,7 @@ impl DenseCompiledProgram {
             let relation_batch = batches.remove(key).expect("every key was checked above");
             bound_keys.insert(
                 path,
-                Self::bind_relation_key(key, relation_batch, related_counts[&path])?,
+                Self::bind_relation_key(path, relation_batch, related_counts[&path])?,
             );
         }
         let mut bound_relations = Vec::with_capacity(self.relations.len());
@@ -2431,46 +2431,61 @@ impl DenseCompiledProgram {
 
     /// Check a key's offsets and stated count, returning its related count.
     fn check_offsets(
-        key: &DenseRelationKey,
+        path: RelationPath,
         relation_batch: &DenseRelationBatchSpec,
-        row_count: usize,
+        owner_count: usize,
     ) -> Result<usize, EvalError> {
-        let name = &key.name;
         let offsets = &relation_batch.offsets;
         // An outer count may still be unconfirmed when checking an inner
         // relation. Check the addition before indexing its offsets.
-        let expected = row_count.checked_add(1).ok_or_else(|| {
-            EvalError::TypeMismatch(format!(
-                "dense batch row_count {row_count} leaves no room for relation `{name}`'s offsets, which need row_count + 1 entries"
-            ))
+        let expected = owner_count.checked_add(1).ok_or_else(|| {
+            EvalError::TypeMismatch(match path {
+                (None, key) => format!(
+                    "dense batch row_count {owner_count} leaves no room for relation `{}`'s offsets, which need row_count + 1 entries",
+                    key.name
+                ),
+                (Some(outer), key) => format!(
+                    "dense relation `{}` claims {owner_count} related rows, which leaves no room for the offsets of `{}` nested in it",
+                    outer.name, key.name
+                ),
+            })
         })?;
         if offsets.len() != expected {
             return Err(EvalError::TypeMismatch(format!(
-                "dense relation `{name}` offsets must have length {expected} (row_count + 1) but has {}",
+                "dense relation {} offsets must have length {expected} ({} + 1) but has {}",
+                relation_label(path),
+                if path.0.is_none() {
+                    "row_count"
+                } else {
+                    "owner rows"
+                },
                 offsets.len()
             )));
         }
         // `expected` is at least 1, so the offsets are non-empty from here on.
         if offsets[0] != 0 {
             return Err(EvalError::TypeMismatch(format!(
-                "dense relation `{name}` offsets must start at 0 but starts at {}",
+                "dense relation {} offsets must start at 0 but starts at {}",
+                relation_label(path),
                 offsets[0]
             )));
         }
         if let Some(index) = offsets.windows(2).position(|pair| pair[0] > pair[1]) {
             return Err(EvalError::TypeMismatch(format!(
-                "dense relation `{name}` offsets must be non-decreasing, but offsets[{index}] = {} is greater than offsets[{}] = {}",
+                "dense relation {} offsets must be non-decreasing, but offsets[{index}] = {} is greater than offsets[{}] = {}",
+                relation_label(path),
                 offsets[index],
                 index + 1,
                 offsets[index + 1]
             )));
         }
-        let related_count = offsets[row_count];
+        let related_count = offsets[owner_count];
         if let Some(stated) = relation_batch.related_row_count
             && stated != related_count
         {
             return Err(EvalError::TypeMismatch(format!(
-                "dense relation `{name}` offsets end at {related_count} but related_row_count is {stated}"
+                "dense relation {} offsets end at {related_count} but related_row_count is {stated}",
+                relation_label(path)
             )));
         }
         Ok(related_count)
@@ -2483,11 +2498,10 @@ impl DenseCompiledProgram {
     /// Every column the schemas read was length-checked already, so any
     /// supplied column that disagrees here is one no schema reads.
     fn confirm_related_count(
-        key: &DenseRelationKey,
+        path: RelationPath,
         relation_batch: &DenseRelationBatchSpec,
         related_count: usize,
     ) -> Result<(), EvalError> {
-        let name = &key.name;
         // Every supplied column's length: the columns with values, then the
         // ones supplied by length alone.
         let lengths = || {
@@ -2510,17 +2524,20 @@ impl DenseCompiledProgram {
             || lengths().any(|(_, length)| length == related_count);
         if !confirmed && disagreeing.is_none() {
             return Err(EvalError::TypeMismatch(format!(
-                "dense relation `{name}` offsets end at {related_count}, but no related column was supplied to confirm {related_count} related rows; supply the relation's related columns or set related_row_count to the number of related rows the offsets index (one per root and member pair)"
+                "dense relation {} offsets end at {related_count}, but no related column was supplied to confirm {related_count} related rows; supply the relation's related columns or set related_row_count to the number of related rows the offsets index (one per {} and member pair)",
+                relation_label(path),
+                if path.0.is_none() { "root" } else { "owner" }
             )));
         }
         if confirmed && related_count > MAX_DENSE_ROWS {
             return Err(EvalError::TypeMismatch(format!(
-                "dense relation `{name}` claims {related_count} related rows, more than the {MAX_DENSE_ROWS} a dense batch can hold"
+                "dense relation {} claims {related_count} related rows, more than the {MAX_DENSE_ROWS} a dense batch can hold",
+                relation_label(path)
             )));
         }
         // A supplied column that disagrees confirms nothing and is malformed.
         if let Some((input, length)) = disagreeing {
-            return Err(related_length_mismatch(input, name, length, related_count));
+            return Err(related_length_mismatch(input, path, length, related_count));
         }
         Ok(())
     }
@@ -2530,7 +2547,7 @@ impl DenseCompiledProgram {
     /// allocator reports as failed is an error rather than an abort. A
     /// reservation that succeeds says nothing about later allocations.
     fn bind_relation_key(
-        key: &DenseRelationKey,
+        path: RelationPath,
         relation_batch: DenseRelationBatchSpec,
         related_count: usize,
     ) -> Result<BoundRelationKey, EvalError> {
@@ -2538,8 +2555,8 @@ impl DenseCompiledProgram {
         let mut owners = Vec::new();
         owners.try_reserve_exact(related_count).map_err(|_| {
             EvalError::TypeMismatch(format!(
-                "dense relation `{}` claims {related_count} related rows, more than this process can allocate",
-                key.name
+                "dense relation {} claims {related_count} related rows, more than this process can allocate",
+                relation_label(path)
             ))
         })?;
         for (row, pair) in offsets.windows(2).enumerate() {
@@ -2569,14 +2586,28 @@ fn first_by_name<'a>(
         .min_by_key(|(name, _)| *name)
 }
 
+/// A relation's place in a batch: the outer batch that holds it, if any, and
+/// its own key.
+type RelationPath<'a> = (Option<&'a DenseRelationKey>, &'a DenseRelationKey);
+
+/// A relation as the errors about its batch name it. An inner relation names
+/// its outer one, because several outer batches can hold the same relation.
+fn relation_label((outer, key): RelationPath) -> String {
+    match outer {
+        None => format!("`{}`", key.name),
+        Some(outer) => format!("`{}` nested in `{}`", key.name, outer.name),
+    }
+}
+
 fn related_length_mismatch(
     input: &str,
-    relation: &str,
+    path: RelationPath,
     length: usize,
     related_count: usize,
 ) -> EvalError {
     EvalError::TypeMismatch(format!(
-        "dense relation input `{input}` for `{relation}` has length {length} but related row count is {related_count}"
+        "dense relation input `{input}` for {} has length {length} but related row count is {related_count}",
+        relation_label(path)
     ))
 }
 
@@ -2815,10 +2846,10 @@ struct DenseCompiler<'a> {
 /// and evaluating them recurse through the whole chain. Past this bound dense
 /// declines the program; the generic API evaluates it. The bound is a property
 /// of the program alone, so every build and host declines the same programs.
-/// It also caps the stack inlining uses: in a release build for arm64, a chain
-/// at the bound took between 0.9 and 1.6 MiB to compile and evaluate, most
-/// when its rules are dated. Other targets can need more, and debug frames are
-/// far larger.
+/// It also caps the stack inlining uses: in a release build for arm64, measured
+/// chains at the bound needed between 0.7 and 2.1 MiB to compile and evaluate,
+/// most when their rules are dated and round. Other targets can need more, and
+/// debug frames are far larger.
 pub const MAX_INLINE_DEPTH: usize = 512;
 
 /// Why compiling a rule stopped: an error, or a dependency deferred to the
@@ -3816,6 +3847,9 @@ impl<'a> DenseCompiler<'a> {
         }
     }
 
+    // Kept out of `compile_related_predicate_node`, which every level of
+    // a chain of inlined rules repeats: its frame sets the stack compiling takes.
+    #[inline(never)]
     fn compile_related_predicate(
         &mut self,
         relation_index: usize,
@@ -3959,6 +3993,9 @@ impl<'a> DenseCompiler<'a> {
         }
     }
 
+    // Kept out of `compile_related_scalar_node`, which every level of
+    // a chain of inlined rules repeats: its frame sets the stack compiling takes.
+    #[inline(never)]
     fn compile_related_scalar(
         &mut self,
         relation_index: usize,

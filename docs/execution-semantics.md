@@ -640,9 +640,10 @@ compiler returns `DenseCompileError::Unsupported` and the generic API
 evaluates the program. The bound depends on the program alone. It is a
 compile-time decline, like the other unsupported shapes, not an evaluation
 error. Inlined levels do not defer, so the bound, not the deferral
-threshold, caps the stack they use: a chain of rules at the bound compiles
-and evaluates on a 1 MiB thread in a release build but not on 512 KiB, and a
-debug build needs far more.
+threshold, caps the stack they use. In a release build for arm64, measured
+chains of rules at the bound needed between 0.7 and 2.1 MiB to compile and
+evaluate, most when the rules are dated and round. Other targets can need
+more, and a debug build needs far more.
 
 ## Deep programs
 
