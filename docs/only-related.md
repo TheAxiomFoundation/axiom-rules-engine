@@ -67,8 +67,8 @@ relationship as false. A policy using it must independently specify the meaning
 of its relation and decision context; it must not assume that different persons
 in one household necessarily share a decision.
 
-The dense compiler retains its existing restrictions on nested relation
-aggregations. A projection nested inside another relation expression is refused
+The dense compiler allows `sum` and `count` over one inner base relation.
+A projection nested inside another relation expression is refused
 rather than approximated. In lifetime execution a standalone relation projection
 has no single relation period and is refused; use an explicit supported
 per-period reduction when that is the intended calculation. These restrictions

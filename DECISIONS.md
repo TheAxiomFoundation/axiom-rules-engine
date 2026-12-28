@@ -4,6 +4,20 @@ Short decision log for architecture choices. Publicly and internally, this is
 the Axiom Rules Engine; the Rust crate and executable are `axiom-rules-engine`. One
 entry per decision, most recent first.
 
+## 2026-12-28 — Sum and count a member's related rows in dense mode
+
+**Decision.** Allow a related expression to sum or count one inner base
+relation, optionally filtered. Index its batch by the outer base relation
+and the inner relation, and use the same reductions at both levels.
+
+**Why.** Callers can pass withdrawals for each person on a return and let
+the engine apply the withdrawal rules and filters (#359).
+
+**Consequences.** A derived outer relation shares its source's inner rows.
+Callers repeat rows for shared members in outer batch order. Each level
+passes the first failing row's error to its owner. Rust batch literals
+that specify every field must supply `nested` or use `..Default::default()`.
+
 ## 2026-12-24 — Read bare numbers within decimal precision
 
 **Decision.** Reread every module alongside YAML's tree. For bare floats in

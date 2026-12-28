@@ -505,9 +505,23 @@ entity ids, `EmptyRelatedAggregate` names the root entity kind where explain
 names the entity id, as a missing root input does, and `MissingRelation` and
 `AmbiguousRelation` name the row index, as `only_related` does. Each names
 the relation as the formula does, a derived relation included, although its
-batch is its base relation's. An aggregation nested inside a
-related expression (a related rule that itself aggregates) makes the dense
-compiler reject the program, whichever aggregate it is.
+batch is its base relation's. A related expression can sum or count one
+level of inner rows, with or without a filter. For example, a return can
+sum each person's savings after subtracting that person's withdrawals.
+This also works in a related person's rule read by a derived relation's
+predicate. Dense rejects aggregation directly in that predicate or in a
+rule it reads on the current record. It also rejects a derived inner
+relation, an inner `only_related`, `min`, `max` or `only`, and a third level.
+
+The outer schema precedes the inner schema. The inner schema's `nested_in`
+names the outer base batch. Supply the inner batch in that batch's `nested`
+map. Its offsets start at zero and give one range per outer related row
+in batch order, before filtering. Repeat a person and their withdrawals
+for each return they belong to. The engine cannot detect a wrong order.
+The inner offsets do not confirm how many people there are. Supply
+`related_row_count` when there are people but no outer column. A relation
+read under two different base batches or at the root needs separate rows
+at each location.
 
 A derived relation's path source or predicate using a qualified read
 (`anchor.name`, `candidate.name`), relation atom, term comparison or `exists`
