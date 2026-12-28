@@ -397,7 +397,7 @@ fn v1_retains_schema_selection_and_commencement_refusals() {
     assert!(
         run(fixture(), input.clone())
             .unwrap_err()
-            .contains("versioned derived")
+            .contains("derived `history_total` has no formula version at 1991-01-01")
     );
     let mut program = fixture().program;
     program.derived[0].versions.remove(0);

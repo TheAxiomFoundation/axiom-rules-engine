@@ -543,13 +543,25 @@ fallibly. Three errors do: a `match` with no arm for its subject
 (`LifetimePeriodVaryingInput`), and a `sum_top_n` whose `n` varies across
 periods (`OverPeriodsTopNPeriodVarying`).
 
-A rule before its commencement date fails the rows that reach it, as the
-explain path reports `MissingDerivedFormulaVersion` for that rule; a rule no
-live row reaches cannot fail the batch. This also applies to a derived value
-or judgment inlined into a related aggregate or a derived relation's filter.
-Dense supports a single unbounded formula version for those dependencies;
-multiple versions or an `effective_to` bound make compilation fail with
-`DenseCompileError::Unsupported`. For `min`, `max` and `only`, a refusal of
+Dense chooses the formula with the latest start among versions in force on
+the first day of the period. Both bounds are inclusive. An unversioned rule
+uses its formula. A versioned rule has no fallback formula. Before commencement,
+in a gap or after expiry, only rows that reach the rule fail with
+`MissingDerivedFormulaVersion`, naming the rule and that day. This also
+applies to a value or judgment in a related aggregate or a derived relation's
+filter.
+
+Without a calculation period, dense compiles every version of each reached
+rule once. An unsupported expression in any version prevents compilation,
+even for a caller who will run only other periods. All versions must agree
+on whether they give a scalar or a judgment and whether they reduce over
+periods, directly or through another rule. Dense checks every version for
+nested reductions. It registers the inputs, parameters and relations of all
+versions. An absent column fails only rows that read it. A batch must supply
+every registered relation, even one used only by an inactive version, or
+binding fails with `UnknownRelation`.
+
+For `min`, `max` and `only`, a refusal of
 the value the aggregate reads or of its `where` clause names the function and
 the relation. A refusal from the relation itself, such as a derived relation's
 filter, names only the construct that cannot be compiled: every reader of the
@@ -561,8 +573,9 @@ order where explain reports the first in sorted id order.
 Lifetime execution (`execute_lifetime*`) has no explain counterpart. It follows
 the same laziness: a reduction, a period-invariant input check and a top-N
 count see only the rows that reach them, and a row stops at its first failing
-period. Inside a reduction, each reached rule's commencement is checked against
-that reduction period's start. The `n` argument of `sum_top_n_over_periods` is
+period. Inside a reduction, dense selects each rule's version at the start
+of each observation. Outside reductions it uses the reference period, the
+last supplied. The `n` argument of `sum_top_n_over_periods` is
 also evaluated and checked in every period before its invariance check, unless
 `n` itself reduces over periods (a per-person count of qualifying periods, for
 example). Such an `n` has no per-period value, so it is evaluated once in the
@@ -571,15 +584,10 @@ period, a bare input outside them must be period-invariant as for any lifetime
 value, and a parameter lookup outside them is made in every period and must
 agree, failing the row with `OverPeriodsTopNPeriodVarying` otherwise. An
 interval table operation outside them is made in every period and must agree
-in the same way. In the
-lifetime context, requested outputs and derived rules referenced outside a
-reduction are checked against the reference period's start: the chronologically
-last supplied period. A row that reaches a
-rule before its commencement fails with `MissingDerivedFormulaVersion`, naming
-the rule and the applicable period start, just as per-period dense and explain
-do for that period. Untaken branches do not fail. Lifetime uses the same dense
-compiler as per-period execution: derived rules with an `effective_to` bound or
-multiple formula versions are refused with `DenseCompileError::Unsupported`.
+in the same way. A rule with several versions read outside those inner
+reductions must also give the same value in every supplied period. A gap
+fails the row with `MissingDerivedFormulaVersion` at that period's start.
+A single open version keeps its reference-period check.
 
 A calculation lifetime plan (`dense::CalculationLifetimePlan`, behind the
 `lifetime-request/v2` CLI request) fixes law at one calculation period

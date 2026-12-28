@@ -393,7 +393,7 @@ rules:
 }
 
 #[test]
-fn compiled_relations_and_version_selection_remain_unsupported() {
+fn compiled_relations_remain_unsupported_but_version_selection_succeeds() {
     let source = r#"
 format: rulespec/v1
 rules:
@@ -422,18 +422,22 @@ rules:
     assert!(matches!(error, LifetimeApiError::Unsupported(_)), "{error}");
     assert!(error.to_string().contains("relation context"));
 
-    let mut program = artifact("sum_over_periods(amount)", "Money").program;
+    let original = artifact("sum_over_periods(amount)", "Money");
+    let mut program = original.program.clone();
     let mut later = program.derived[0].versions[0].clone();
     later.effective_from = "2002-01-01".parse().unwrap();
     program.derived[0].versions[0].effective_to = Some("2001-12-31".parse().unwrap());
     program.derived[0].versions.push(later);
-    let error = run_request(
+    let result = run_request(
         CompiledProgramArtifact::compile(program).unwrap(),
         request(),
     )
-    .unwrap_err();
-    assert!(matches!(error, LifetimeApiError::Compile(_)), "{error}");
-    assert!(error.to_string().contains("versioned derived formulas"));
+    .unwrap();
+    assert_eq!(result["reference_period"], year(2002));
+    assert_eq!(
+        result["outputs"],
+        run_request(original, request()).unwrap()["outputs"]
+    );
 }
 
 #[test]

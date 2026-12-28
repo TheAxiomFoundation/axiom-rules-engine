@@ -4,6 +4,26 @@ Short decision log for architecture choices. Publicly and internally, this is
 the Axiom Rules Engine; the Rust crate and executable are `axiom-rules-engine`. One
 entry per decision, most recent first.
 
+## 2026-12-28 — Dense selects derived versions by period
+
+**Decision.** Without a calculation period, dense compiles all versions of a
+reached rule. Each read uses the version with the latest start covering the
+period's first day, including reads through relations. This supersedes the
+dense refusals in “A nested reduction is refused wherever it stands”
+(2026-12-24) and “Artifact v2 makes `effective_to` executable and fail-closed”
+(2026-07-21).
+
+**Why.** A caller running a population over several years needs to compile
+once even when a formula expires or changes between years (#360).
+
+**Consequences.** Only rows reaching a gap fail. Every version must compile,
+and each batch must supply the relations used by any version. Versions must
+agree on whether they reduce over periods. A reduction selects formulas per
+observation and an outer rule uses the reference period. A top-N count that
+itself reduces checks that a multi-version rule outside its inner reductions
+gives the same value across observations. A calculation plan still compiles
+only its selected versions.
+
 ## 2026-12-24 — Read bare numbers within decimal precision
 
 **Decision.** Reread every module alongside YAML's tree. For bare floats in

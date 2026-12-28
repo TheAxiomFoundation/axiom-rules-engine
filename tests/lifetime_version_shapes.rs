@@ -1,15 +1,15 @@
-//! Lifetime uses the same dense version-shape restrictions and the same
-//! commencement checks for rules inlined on a related-entity axis.
+//! Lifetime and per-period dense execution share version selection for
+//! rules inlined on a related-entity axis.
 
 use std::collections::HashMap;
 
 use axiom_rules_engine::compile::CompiledProgramArtifact;
 use axiom_rules_engine::dense::{
-    DenseBatchSpec, DenseColumn, DenseCompileError, DenseCompiledProgram, DenseRelationBatchSpec,
-    DenseRelationKey,
+    DenseBatchSpec, DenseColumn, DenseCompileError, DenseCompiledProgram, DenseOutputValue,
+    DenseRelationBatchSpec, DenseRelationKey,
 };
 use axiom_rules_engine::engine::EvalError;
-use axiom_rules_engine::model::{Period, PeriodKind};
+use axiom_rules_engine::model::{DType, Period, PeriodKind};
 
 fn year(year: i32) -> Period {
     Period {
@@ -92,25 +92,60 @@ fn assert_missing(error: EvalError, period: &Period) {
     );
 }
 
-/// These refusals predate #260: neither execution entry point can be called
-/// until the shared dense compiler accepts the program. In particular,
-/// lifetime does not silently select or ignore a bounded or later version.
 #[test]
-fn lifetime_and_per_period_share_bounded_and_multiple_version_refusals() {
-    for shape in ["bounded", "multiple"] {
-        let error = compile(&root_module(shape), "Worker").unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "dense compilation does not yet support versioned derived formulas in `dated`; use generic API execution",
-            "root rule with {shape} version shape"
+fn lifetime_and_per_period_share_bounded_and_multiple_version_selection() {
+    for shape in ["open", "bounded", "multiple"] {
+        let check = |program: &DenseCompiledProgram,
+                     name: &str,
+                     batch: DenseBatchSpec,
+                     amount: Option<i64>| {
+            let outputs = [name.to_string()];
+            for period in [year(2026), year(2027)] {
+                let periods = std::slice::from_ref(&period);
+                let results = if name == "annual" {
+                    [
+                        program.execute(&period, batch.clone(), &outputs),
+                        program.execute_f64(&period, batch.clone(), &outputs),
+                    ]
+                } else {
+                    [
+                        program.execute_lifetime(periods, vec![batch.clone()], &outputs),
+                        program.execute_lifetime_f64(periods, vec![batch.clone()], &outputs),
+                    ]
+                };
+                for result in results {
+                    if shape == "bounded" && period.start == year(2027).start && amount.is_some() {
+                        assert_missing(result.unwrap_err(), &period);
+                    } else {
+                        let DenseOutputValue::Scalar(column) = &result.unwrap().outputs[name]
+                        else {
+                            panic!("expected a number for {name}");
+                        };
+                        assert_eq!(
+                            column.scalar_value_at(0, &DType::Integer).as_decimal(),
+                            Some(amount.unwrap_or(0).into())
+                        );
+                    }
+                }
+            }
+        };
+        check(
+            &compile(&root_module(shape), "Worker").unwrap(),
+            "dated",
+            DenseBatchSpec {
+                row_count: 1,
+                inputs: HashMap::new(),
+                relations: HashMap::new(),
+            },
+            Some(1),
         );
         for judgment in [false, true] {
-            let error = compile(&related_module(shape, judgment), "Household").unwrap_err();
-            assert_eq!(
-                error.to_string(),
-                "dense compilation does not yet support versioned inlined derived formulas in `dated`; use generic API execution",
-                "inlined rule with {shape} version shape (judgment={judgment})"
-            );
+            let program = compile(&related_module(shape, judgment), "Household").unwrap();
+            for name in ["annual", "lifetime"] {
+                let amount = if judgment { 1 } else { 7 };
+                check(&program, name, related_batch(true), Some(amount));
+                check(&program, name, related_batch(false), None);
+            }
         }
     }
 }
