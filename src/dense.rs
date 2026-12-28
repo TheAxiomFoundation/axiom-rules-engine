@@ -520,6 +520,8 @@ struct CompiledParameter {
 
 #[derive(Clone, Debug)]
 pub struct DenseCompiledProgram {
+    // Keep the formula graph for output-specific checks, including inlined rules.
+    graph: std::sync::Arc<Program>,
     root_entity: String,
     root_inputs: Vec<String>,
     /// Set of root input indices that are only ever referenced via
@@ -628,12 +630,44 @@ impl DenseCompiledProgram {
         self.execute_with::<f64>(period, batch, outputs)
     }
 
+    fn check_versions(&self, periods: &[Period], outputs: &[String]) -> Result<(), EvalError> {
+        let deps = self.graph.dependencies(outputs, None);
+        for (index, period) in periods.iter().enumerate() {
+            let mut mismatch = None;
+            for &name in deps.outside.union(&deps.reduced) {
+                if index + 1 != periods.len() && !deps.reduced.contains(name) {
+                    continue;
+                }
+                let Some(rule) = self.graph.derived.get(name) else {
+                    continue;
+                };
+                let Some(active) = rule.semantics_at(period) else {
+                    return Err(EvalError::MissingDerivedFormulaVersion {
+                        derived: name.to_owned(),
+                        at: period.start,
+                    });
+                };
+                // Compare version identity even if the formulas have equal values.
+                if !std::ptr::eq(active, rule.compiled_semantics()) {
+                    mismatch.get_or_insert(name);
+                }
+            }
+            if let Some(name) = mismatch {
+                return Err(EvalError::TypeMismatch(format!(
+                    "versioned derived formulas in `{name}`; use generic API execution"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     fn execute_with<N: DenseNum>(
         &self,
         period: &Period,
         batch: DenseBatchSpec,
         outputs: &[String],
     ) -> Result<DenseExecutionResult, EvalError> {
+        self.check_versions(std::slice::from_ref(period), outputs)?;
         let batch = self.bind_batch(batch)?;
         let mut executor: DenseExecutor<'_, N> = DenseExecutor::new(self, period, batch);
         let mut result = HashMap::new();
@@ -732,6 +766,7 @@ impl DenseCompiledProgram {
             }
         }
 
+        self.check_versions(periods, outputs)?;
         // Bind every period's batch and require identical row counts (positional
         // alignment). Row `i` is the same entity across every period.
         let mut bound = Vec::with_capacity(batches.len());
@@ -1042,6 +1077,11 @@ impl<'a> DenseCompiler<'a> {
 
     fn finish(self) -> DenseCompiledProgram {
         DenseCompiledProgram {
+            graph: std::sync::Arc::new(Program {
+                derived: self.program.derived.clone(),
+                relations: self.program.relations.clone(),
+                ..Program::default()
+            }),
             root_entity: self.root_entity,
             root_inputs: self.root_inputs,
             optional_root_inputs: self.optional_root_inputs,
@@ -1067,11 +1107,18 @@ impl<'a> DenseCompiler<'a> {
             self.program.derived.get(name).ok_or_else(|| {
                 DenseCompileError::Unsupported(format!("unknown derived `{name}`"))
             })?;
-        if !derived.versions.is_empty() {
-            return Err(DenseCompileError::Unsupported(format!(
-                "versioned derived formulas in `{name}`; use generic API execution"
-            )));
-        }
+        // One version without an end date compiles directly, and its start is
+        // checked at execution. Several versions or an end date need a choice
+        // per period that a dense plan cannot express.
+        let semantics = match derived.versions.as_slice() {
+            [] => &derived.semantics,
+            [v] if v.effective_to.is_none() => &v.semantics,
+            _ => {
+                return Err(DenseCompileError::Unsupported(format!(
+                    "versioned derived formulas in `{name}`; use generic API execution"
+                )));
+            }
+        };
         if derived.entity != self.root_entity && derived.entity != SCALAR_ENTITY {
             return Err(DenseCompileError::CrossEntityDependency {
                 derived: name.to_string(),
@@ -1081,7 +1128,7 @@ impl<'a> DenseCompiler<'a> {
         }
 
         self.visiting.insert(name.to_string());
-        let compiled_semantics = match &derived.semantics {
+        let compiled_semantics = match semantics {
             DerivedSemantics::Scalar(expr) => {
                 CompiledSemantics::Scalar(self.compile_scalar_expr(name, expr)?)
             }
@@ -1326,15 +1373,16 @@ impl<'a> DenseCompiler<'a> {
                         "unknown related judgment dependency `{name}`"
                     ))
                 })?;
+                let semantics = derived.compiled_semantics();
                 let relation = &self.relations[relation_index];
                 if relation.current_entity.as_deref() == Some(derived.entity.as_str())
                     || derived.entity == self.root_entity
                 {
-                    return match &derived.semantics {
+                    return match semantics {
                         DerivedSemantics::Judgment(expr) => {
-                            Ok(CompiledRelatedJudgmentExpr::RootJudgment(Box::new(
-                                self.compile_current_judgment_expr(name, &derived.entity, expr)?,
-                            )))
+                            let value =
+                                self.compile_current_judgment_expr(name, &derived.entity, expr)?;
+                            Ok(CompiledRelatedJudgmentExpr::RootJudgment(Box::new(value)))
                         }
                         DerivedSemantics::Scalar(_) => {
                             Err(DenseCompileError::Unsupported(format!(
@@ -1351,7 +1399,7 @@ impl<'a> DenseCompiler<'a> {
                         derived.entity, relation.key.name
                     )));
                 }
-                match &derived.semantics {
+                match semantics {
                     DerivedSemantics::Judgment(expr) => {
                         self.compile_related_predicate(relation_index, expr)
                     }
@@ -1403,16 +1451,17 @@ impl<'a> DenseCompiler<'a> {
                         "unknown related scalar dependency `{name}`"
                     ))
                 })?;
+                let semantics = derived.compiled_semantics();
                 let relation = &self.relations[relation_index];
                 if relation.current_entity.as_deref() == Some(derived.entity.as_str())
                     || derived.entity == self.root_entity
                     || derived.entity == SCALAR_ENTITY
                 {
-                    return match &derived.semantics {
+                    return match semantics {
                         DerivedSemantics::Scalar(expr) => {
-                            Ok(CompiledRelatedScalarExpr::RootScalar(Box::new(
-                                self.compile_current_scalar_expr(name, &derived.entity, expr)?,
-                            )))
+                            let value =
+                                self.compile_current_scalar_expr(name, &derived.entity, expr)?;
+                            Ok(CompiledRelatedScalarExpr::RootScalar(Box::new(value)))
                         }
                         DerivedSemantics::Judgment(_) => {
                             Err(DenseCompileError::Unsupported(format!(
@@ -1429,7 +1478,7 @@ impl<'a> DenseCompiler<'a> {
                         derived.entity, relation.key.name
                     )));
                 }
-                match &derived.semantics {
+                match semantics {
                     DerivedSemantics::Scalar(expr) => {
                         self.compile_related_scalar(relation_index, expr)
                     }
@@ -1540,7 +1589,8 @@ impl<'a> DenseCompiler<'a> {
                         entity: dependency.entity.clone(),
                     });
                 }
-                match &dependency.semantics {
+                let semantics = dependency.compiled_semantics();
+                match semantics {
                     DerivedSemantics::Scalar(expr) => {
                         self.compile_current_scalar_expr(name, &dependency.entity, expr)
                     }
@@ -1667,7 +1717,8 @@ impl<'a> DenseCompiler<'a> {
                         entity: dependency.entity.clone(),
                     });
                 }
-                match &dependency.semantics {
+                let semantics = dependency.compiled_semantics();
+                match semantics {
                     DerivedSemantics::Judgment(expr) => {
                         self.compile_current_judgment_expr(name, &dependency.entity, expr)
                     }

@@ -82,10 +82,22 @@ the next version produces the ordinary missing-parameter or missing-derived-
 version error. An `effective_to` before its `effective_from` is rejected when
 the program is compiled or a compiled artifact is loaded.
 
-Explain and bulk-fast execution honor bounded derived versions directly. The
-standalone `DenseCompiledProgram` compiler continues to reject every versioned
-derived formula, including a single bounded version; callers using that surface
-must use generic execution until dated-derived dense compilation is added.
+A rule with one open version keeps its start date. Use
+`effective_from: 0001-01-01` for a rule that applies in every period.
+
+Explain selects a version on the first day of the period. It reports a
+missing version only if the calculation actually needs that rule.
+
+Bulk-fast checks everything the requested outputs can reach, including both
+branches, all Boolean operands and relation filters. If any reachable rule or
+parameter has no active version, explain handles the whole request.
+
+Dense checks the formulas it compiled and reports a missing version even on
+an unused branch or an empty relation. It accepts only a single open version
+or an unversioned rule directly, and rejects a run if a rule read through a
+relation needs a version other than the last listed one. Lifetime execution
+checks reduction arguments (including `n`) in every period and other references
+in the last supplied period.
 
 RuleSpec files must not use top-level `relations:`. Runtime predicates are
 normal rule records:
