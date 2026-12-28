@@ -1085,9 +1085,12 @@ fn rounded_filter_reaches_the_future_judgment() {
     );
     let plan = DenseCompiledProgram::from_artifact(&a, Some("Household")).unwrap();
     let r = plan
-        .execute(&model_day(august), batch, &["total".into()])
+        .execute_f64(&model_day(august), batch, &["total".into()])
         .unwrap();
-    assert_eq!(dense_answer(&r.outputs["total"]), Answer::Number(1. / 3.));
+    assert_eq!(
+        dense_answer(&r.outputs["total"]),
+        Answer::Number(0.3333333333333333)
+    );
 }
 
 #[test]
