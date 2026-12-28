@@ -104,8 +104,8 @@ fn lifetime_program(case: &Case, calculation: bool) -> ProgramSpec {
     let mut program = CompiledProgramArtifact::from_rulespec_str(&source)
         .unwrap_or_else(|error| panic!("{error}\n{source}"))
         .program;
-    // Legacy dense deliberately refuses multi-version formulas. Keep its
-    // accepted profile unbounded; fixed-law mode covers formula versioning.
+    // This profile has one open version. Fixed-law mode covers formula
+    // versioning.
     if !calculation {
         let annual = program
             .derived

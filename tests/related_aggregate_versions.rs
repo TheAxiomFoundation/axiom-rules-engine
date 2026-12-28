@@ -259,7 +259,7 @@ fn dense_commencement_checks_are_lazy_for_empty_and_skipped_paths() {
 }
 
 #[test]
-fn dense_refuses_complex_related_versions_naming_the_construct() {
+fn dense_matches_explain_for_complex_related_versions() {
     let scalar_versions = [
         "      - effective_from: '2026-01-01'\n        effective_to: '2026-12-31'\n        formula: age + 1",
         "      - effective_from: '2026-01-01'\n        formula: age + 1\n      - effective_from: '2027-01-01'\n        formula: age + 2",
@@ -268,46 +268,134 @@ fn dense_refuses_complex_related_versions_naming_the_construct() {
         "      - effective_from: '2026-01-01'\n        effective_to: '2026-12-31'\n        formula: age >= 0",
         "      - effective_from: '2026-01-01'\n        formula: age >= 0\n      - effective_from: '2027-01-01'\n        formula: age >= 5",
     ];
-    for function in ["min", "max", "only"] {
-        for scalar in scalar_versions {
-            let formula = format!("{function}(member_of_family.child_value)");
-            let artifact = CompiledProgramArtifact::from_rulespec_str(&source(
-                &formula,
-                scalar,
-                PREDICATE_2026,
-            ))
-            .unwrap();
-            assert!(
-                matches!(DenseCompiledProgram::from_artifact(&artifact, Some("Family")), Err(DenseCompileError::Unsupported(message)) if message.contains(function) && message.contains("child_value")),
-                "{formula}"
-            );
-        }
+
+    #[derive(Clone, Copy)]
+    enum Expected {
+        Value(i64),
+        Missing(&'static str),
+        Empty,
     }
-    for function in ["min_where", "max_where"] {
-        for scalar in scalar_versions {
-            let formula = format!("{function}(member_of_family, child_value, child_eligible)");
-            let artifact = CompiledProgramArtifact::from_rulespec_str(&source(
-                &formula,
-                scalar,
-                PREDICATE_2026,
-            ))
-            .unwrap();
-            assert!(
-                matches!(DenseCompiledProgram::from_artifact(&artifact, Some("Family")), Err(DenseCompileError::Unsupported(message)) if message.contains(function) && message.contains("child_value")),
-                "{formula}"
-            );
+    use Expected::*;
+    let check = |formula: &str,
+                 scalar: &str,
+                 predicate: &str,
+                 member: bool,
+                 early: Expected,
+                 late: Expected| {
+        let artifact =
+            CompiledProgramArtifact::from_rulespec_str(&source(formula, scalar, predicate))
+                .unwrap();
+        let program = DenseCompiledProgram::from_artifact(&artifact, Some("Family")).unwrap();
+        for (start, end, expected) in [
+            ("2026-12-01", "2026-12-31", early),
+            ("2026-12-31", "2026-12-31", early),
+            ("2027-01-01", "2027-01-31", late),
+            ("2026-12-15", "2027-01-14", early),
+        ] {
+            let period = PeriodSpec {
+                kind: PeriodKindSpec::Month,
+                start: start.parse().unwrap(),
+                end: end.parse().unwrap(),
+            };
+            let general = explain(&artifact, &period, member);
+            let column = dense(&program, &period, member);
+            match expected {
+                Value(n) => {
+                    assert_eq!(
+                        numeric(&general.unwrap()),
+                        Decimal::from(n),
+                        "{formula} {start}"
+                    );
+                    assert_eq!(
+                        column
+                            .unwrap()
+                            .scalar_value_at(0, &axiom_rules_engine::model::DType::Decimal)
+                            .as_decimal(),
+                        Some(Decimal::from(n)),
+                        "{formula} {start}"
+                    );
+                }
+                Missing(name) => {
+                    let error = general.unwrap_err();
+                    assert!(
+                        matches!(&error,EvalError::MissingDerivedFormulaVersion {derived,at} if derived==name && *at==period.start),
+                        "{error}"
+                    );
+                    assert_eq!(
+                        column.unwrap_err().to_string(),
+                        error.to_string(),
+                        "{formula} {start}"
+                    );
+                }
+                Empty => {
+                    assert!(
+                        matches!(general, Err(EvalError::EmptyRelatedAggregate { .. })),
+                        "{formula} {general:?}"
+                    );
+                    assert!(
+                        matches!(column, Err(EvalError::EmptyRelatedAggregate { .. })),
+                        "{formula} {column:?}"
+                    );
+                }
+            }
         }
-        for predicate in predicate_versions {
-            let formula = format!("{function}(member_of_family, age, child_eligible)");
-            let artifact = CompiledProgramArtifact::from_rulespec_str(&source(
+    };
+    for function in ["min", "max", "only", "min_where", "max_where"] {
+        let formula = if function.ends_with("_where") {
+            format!("{function}(member_of_family, child_value, child_eligible)")
+        } else {
+            format!("{function}(member_of_family.child_value)")
+        };
+        check(
+            &formula,
+            scalar_versions[0],
+            PREDICATE_2026,
+            true,
+            Value(3),
+            Missing("child_value"),
+        );
+        check(
+            &formula,
+            scalar_versions[1],
+            PREDICATE_2026,
+            true,
+            Value(3),
+            Value(4),
+        );
+        if function.ends_with("_where") {
+            check(
                 &formula,
+                scalar_versions[0],
+                "      - effective_from: '2026-01-01'\n        formula: age < 0",
+                true,
+                Empty,
+                Empty,
+            );
+            let filtered = format!("{function}(member_of_family, age, child_eligible)");
+            check(
+                &filtered,
                 SCALAR_2026,
-                predicate,
-            ))
-            .unwrap();
-            assert!(
-                matches!(DenseCompiledProgram::from_artifact(&artifact, Some("Family")), Err(DenseCompileError::Unsupported(message)) if message.contains(function) && message.contains("child_eligible")),
-                "{formula}"
+                predicate_versions[0],
+                true,
+                Value(2),
+                Missing("child_eligible"),
+            );
+            check(
+                &filtered,
+                SCALAR_2026,
+                predicate_versions[1],
+                true,
+                Value(2),
+                Empty,
+            );
+        } else {
+            check(
+                &format!("if len(member_of_family) > 0: {formula}\nelse: 7"),
+                scalar_versions[0],
+                PREDICATE_2026,
+                false,
+                Value(7),
+                Value(7),
             );
         }
     }
@@ -413,5 +501,34 @@ fn dense_shared_relation_refusals_do_not_depend_on_the_reader_or_deferral_thresh
                 ),
             }
         }
+    }
+}
+
+#[test]
+fn dense_names_the_aggregate_around_an_unsupported_related_version() {
+    let later = "\n      - effective_from: '2027-01-01'\n        formula: only(member_of_family.family_income)";
+    for function in ["min", "max", "only", "min_where", "max_where"] {
+        let check = |formula: &str, scalar: &str, predicate: &str| {
+            let artifact =
+                CompiledProgramArtifact::from_rulespec_str(&source(formula, scalar, predicate))
+                    .unwrap();
+            let error = DenseCompiledProgram::from_artifact(&artifact, Some("Family")).unwrap_err();
+            let context = format!("while compiling {function} over relation `member_of_family`");
+            assert!(
+                matches!(&error,DenseCompileError::Unsupported(message) if message.contains(&context)),
+                "{formula}: {error}"
+            );
+        };
+        let formula = if function.ends_with("_where") {
+            check(
+                &format!("{function}(member_of_family, age, child_eligible)"),
+                SCALAR_2026,
+                &format!("{PREDICATE_2026}{later} > 0"),
+            );
+            format!("{function}(member_of_family, child_value, child_eligible)")
+        } else {
+            format!("{function}(member_of_family.child_value)")
+        };
+        check(&formula, &format!("{SCALAR_2026}{later}"), PREDICATE_2026);
     }
 }

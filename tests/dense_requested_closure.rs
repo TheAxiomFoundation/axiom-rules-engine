@@ -1186,6 +1186,8 @@ const CHAIN_B: &str = r#"
 format: rulespec/v1
 imports:
   - us:policies/chain/c
+units: [{name: USD, kind: currency, minor_units: 2}]
+inputs: [{name: prior_wages, entity: TaxUnit, dtype: Money, period: Year, unit: USD}]
 rules:
   - name: chain_middle
     kind: derived
@@ -1206,7 +1208,7 @@ rules:
       - effective_from: 2026-01-01
         formula: wages
       - effective_from: 2027-01-01
-        formula: wages * 2
+        formula: input_for_year(prior_wages, 2026)
 "#;
 
 const CHAIN_C: &str = r#"
@@ -1258,8 +1260,8 @@ rules:
 "#;
 
 /// Three imports deep (a, b, c, d), with two rules the output does not reach
-/// in the middle modules: a rule with two formula versions, which dense
-/// declines, and a rule that reads a `Person` rule directly. The whole root
+/// in the middle modules: a rule whose later version reads a selected
+/// year and a rule that reads a `Person` rule directly. The whole root
 /// refuses on whichever it meets first. The output compiles through the
 /// whole chain and gives explain's values, and each unreached rule refuses
 /// only a request that reaches it, with the whole root's error.
@@ -1274,8 +1276,8 @@ fn a_three_import_chain_compiles_only_what_the_output_reaches() {
             (CHAIN_D_TARGET, CHAIN_D),
         ],
     );
-    let versioned = "dense compilation does not yet support versioned derived formulas in \
-                     `versioned_unreached`; use generic API execution";
+    let versioned = "dense compilation does not yet support selected-year input requires \
+                     period-aware Explain execution";
     let crosses = |error: &DenseCompileError| {
         matches!(
             error,
