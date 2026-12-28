@@ -1123,12 +1123,9 @@ enum CompiledJudgmentExpr {
 }
 
 #[derive(Clone, Debug)]
-enum Formulas<E> {
-    Fixed(E),
-    Dated {
-        name: String,
-        versions: Vec<DatedFormula<E>>,
-    },
+struct Formulas<E> {
+    name: String,
+    versions: Vec<DatedFormula<E>>,
 }
 
 #[derive(Clone, Debug)]
@@ -1139,51 +1136,26 @@ struct DatedFormula<E> {
 }
 
 impl<E> Formulas<E> {
-    fn bodies(&self) -> impl Iterator<Item = &E> {
-        let (fixed, dated) = match self {
-            Self::Fixed(body) => (Some(body), &[][..]),
-            Self::Dated { versions, .. } => (None, versions.as_slice()),
-        };
-        fixed.into_iter().chain(dated.iter().map(|v| &v.body))
-    }
-
-    fn needs_period_check(&self) -> bool {
-        match self {
-            Self::Fixed(_) => false,
-            Self::Dated { versions, .. } => versions.len() > 1 || versions[0].end.is_some(),
-        }
-    }
-
-    fn first(&self) -> &E {
-        match self {
-            Self::Fixed(body) => body,
-            Self::Dated { versions, .. } => &versions[0].body,
-        }
-    }
-
     /// Mirror Derived::version_at, including its last-listed tie break.
     /// In a gap evaluate the first body for type only, with no live rows.
     fn select(&self, period: &Period, mask: &RowMask) -> (&E, RowMask, Option<EvalError>) {
-        let body = match self {
-            Self::Fixed(body) => body,
-            Self::Dated { name, versions } => {
-                let selected = versions
-                    .iter()
-                    .filter(|v| {
-                        v.start <= period.start && v.end.is_none_or(|end| period.start <= end)
-                    })
-                    .max_by_key(|v| v.start);
-                let Some(version) = selected else {
-                    let error = EvalError::MissingDerivedFormulaVersion {
-                        derived: name.clone(),
-                        at: period.start,
-                    };
-                    return (self.first(), RowMask::none(mask.len()), Some(error));
-                };
-                &version.body
-            }
+        let selected = self
+            .versions
+            .iter()
+            .filter(|v| v.start <= period.start && v.end.is_none_or(|end| period.start <= end))
+            .max_by_key(|v| v.start);
+        let Some(version) = selected else {
+            let error = EvalError::MissingDerivedFormulaVersion {
+                derived: self.name.clone(),
+                at: period.start,
+            };
+            return (
+                &self.versions[0].body,
+                RowMask::none(mask.len()),
+                Some(error),
+            );
         };
-        (body, mask.clone(), None)
+        (&version.body, mask.clone(), None)
     }
 }
 
@@ -1212,13 +1184,14 @@ fn dense_version<'a>(
 fn compile_formulas<E, Err: From<DenseCompileError>>(
     rule: &Derived,
     selected: Option<(usize, &crate::model::DerivedVersion)>,
+    wrap: impl FnOnce(Box<Formulas<E>>) -> E,
     mut compile: impl FnMut(usize, &DerivedSemantics) -> Result<E, Err>,
-) -> Result<Formulas<E>, Err> {
+) -> Result<E, Err> {
     let Some(first) = rule.versions.first() else {
-        return compile(0, &rule.semantics).map(Formulas::Fixed);
+        return compile(0, &rule.semantics);
     };
     if let Some((index, version)) = selected {
-        return compile(index, &version.semantics).map(Formulas::Fixed);
+        return compile(index, &version.semantics);
     }
     if rule
         .versions
@@ -1239,22 +1212,10 @@ fn compile_formulas<E, Err: From<DenseCompileError>>(
             body: compile(index, &version.semantics)?,
         });
     }
-    Ok(Formulas::Dated {
+    Ok(wrap(Box::new(Formulas {
         name: rule.name.clone(),
         versions,
-    })
-}
-
-fn inline_formulas<E>(
-    rule: &Derived,
-    selected: Option<(usize, &crate::model::DerivedVersion)>,
-    wrap: impl FnOnce(Box<Formulas<E>>) -> E,
-    compile: impl FnMut(usize, &DerivedSemantics) -> Result<E, DenseCompileError>,
-) -> Result<E, DenseCompileError> {
-    Ok(match compile_formulas(rule, selected, compile)? {
-        Formulas::Fixed(body) => body,
-        dated => wrap(Box::new(dated)),
-    })
+    })))
 }
 
 fn named_aggregate_error(
@@ -1274,6 +1235,35 @@ fn named_aggregate_error(
 enum CompiledSemantics {
     Scalar(CompiledScalarExpr),
     Judgment(CompiledJudgmentExpr),
+    Versioned(Box<Formulas<Self>>),
+}
+
+impl CompiledSemantics {
+    fn bodies(&self) -> impl Iterator<Item = &Self> {
+        let (fixed, dated) = match self {
+            Self::Versioned(set) => (None, set.versions.as_slice()),
+            body => (Some(body), &[][..]),
+        };
+        fixed.into_iter().chain(dated.iter().map(|v| &v.body))
+    }
+
+    fn is_scalar(&self) -> bool {
+        matches!(self.bodies().next(), Some(Self::Scalar(_)))
+    }
+
+    fn needs_period_check(&self) -> bool {
+        match self {
+            Self::Versioned(set) => set.versions.len() > 1 || set.versions[0].end.is_some(),
+            _ => false,
+        }
+    }
+
+    fn select(&self, period: &Period, mask: &RowMask) -> (&Self, RowMask, Option<EvalError>) {
+        match self {
+            Self::Versioned(set) => set.select(period, mask),
+            body => (body, mask.clone(), None),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1282,7 +1272,7 @@ struct CompiledDerived {
     /// How explain names the rule when an error leaves it: its id when it has
     /// one, else its name.
     label: Arc<str>,
-    formulas: Formulas<CompiledSemantics>,
+    semantics: CompiledSemantics,
     /// Opt-in output rounding, copied from the model `Derived` at compile time.
     /// Applied to the whole evaluated column before it is cached, so dependents
     /// and direct outputs observe the same rounded values as the other paths.
@@ -1649,7 +1639,7 @@ impl DenseCompiledProgram {
         for name in available {
             compiler.compile_derived(&name)?;
         }
-        compiler.finish()
+        compiler.finish_checked()
     }
 
     /// Compile `outputs` and the rules they reach, and no other rule (#266).
@@ -1767,7 +1757,7 @@ impl DenseCompiledProgram {
         for rule in requested {
             compiler.compile_derived(&rule.name)?;
         }
-        compiler.finish()
+        compiler.finish_checked()
     }
 
     pub fn root_entity(&self) -> &str {
@@ -1880,23 +1870,20 @@ impl DenseCompiledProgram {
         let all = RowMask::all(row_count);
         let mut evaluated = Vec::with_capacity(requested.len());
         for (output, derived_index) in requested {
-            let (value, errors) = match self.derived[derived_index].formulas.first() {
-                CompiledSemantics::Scalar(_) => {
-                    let (column, errors) = drive(
-                        &mut executor,
-                        |executor| executor.evaluate_scalar(derived_index, &all),
-                        |index| self.derived[index].name.clone(),
-                    )?;
-                    (DenseOutputValue::Scalar(column.written()), errors)
-                }
-                CompiledSemantics::Judgment(_) => {
-                    let (values, errors) = drive(
-                        &mut executor,
-                        |executor| executor.evaluate_judgment(derived_index, &all),
-                        |index| self.derived[index].name.clone(),
-                    )?;
-                    (DenseOutputValue::Judgment(values), errors)
-                }
+            let (value, errors) = if self.derived[derived_index].semantics.is_scalar() {
+                let (column, errors) = drive(
+                    &mut executor,
+                    |executor| executor.evaluate_scalar(derived_index, &all),
+                    |index| self.derived[index].name.clone(),
+                )?;
+                (DenseOutputValue::Scalar(column.written()), errors)
+            } else {
+                let (values, errors) = drive(
+                    &mut executor,
+                    |executor| executor.evaluate_judgment(derived_index, &all),
+                    |index| self.derived[index].name.clone(),
+                )?;
+                (DenseOutputValue::Judgment(values), errors)
             };
             evaluated.push((output, value, errors));
         }
@@ -2060,23 +2047,20 @@ impl DenseCompiledProgram {
         let mut evaluated = Vec::with_capacity(outputs.len());
         for output in outputs {
             let derived_index = self.derived_index[output];
-            let (value, errors) = match self.derived[derived_index].formulas.first() {
-                CompiledSemantics::Scalar(_) => {
-                    let (column, errors) = drive(
-                        &mut executor,
-                        |executor| executor.evaluate_scalar(derived_index, &all),
-                        |index| self.derived[index].name.clone(),
-                    )?;
-                    (DenseOutputValue::Scalar(column.written()), errors)
-                }
-                CompiledSemantics::Judgment(_) => {
-                    let (values, errors) = drive(
-                        &mut executor,
-                        |executor| executor.evaluate_judgment(derived_index, &all),
-                        |index| self.derived[index].name.clone(),
-                    )?;
-                    (DenseOutputValue::Judgment(values), errors)
-                }
+            let (value, errors) = if self.derived[derived_index].semantics.is_scalar() {
+                let (column, errors) = drive(
+                    &mut executor,
+                    |executor| executor.evaluate_scalar(derived_index, &all),
+                    |index| self.derived[index].name.clone(),
+                )?;
+                (DenseOutputValue::Scalar(column.written()), errors)
+            } else {
+                let (values, errors) = drive(
+                    &mut executor,
+                    |executor| executor.evaluate_judgment(derived_index, &all),
+                    |index| self.derived[index].name.clone(),
+                )?;
+                (DenseOutputValue::Judgment(values), errors)
             };
             evaluated.push((output.clone(), value, errors));
         }
@@ -2098,10 +2082,13 @@ impl DenseCompiledProgram {
     fn rules_reducing_over_periods(&self) -> Result<Vec<bool>, DenseCompileError> {
         let mut reduces = Vec::with_capacity(self.derived.len());
         for derived in &self.derived {
-            let mut flags = derived.formulas.bodies().map(|body| match body {
+            let mut flags = derived.semantics.bodies().map(|body| match body {
                 CompiledSemantics::Scalar(expr) => self.scalar_reduces_over_periods(expr, &reduces),
                 CompiledSemantics::Judgment(expr) => {
                     self.judgment_reduces_over_periods(expr, &reduces)
+                }
+                CompiledSemantics::Versioned(_) => {
+                    unreachable!("bodies yields individual formulas")
                 }
             });
             let reduction = flags.next().expect("each rule has a formula");
@@ -2978,7 +2965,13 @@ impl<'a> DenseCompiler<'a> {
         }
     }
 
-    fn finish(mut self) -> Result<DenseCompiledProgram, DenseCompileError> {
+    fn finish_checked(self) -> Result<DenseCompiledProgram, DenseCompileError> {
+        let mut program = self.finish();
+        program.reducing_rules = program.rules_reducing_over_periods()?;
+        Ok(program)
+    }
+
+    fn finish(mut self) -> DenseCompiledProgram {
         self.selected_versions
             .sort_by_key(|selection| match selection {
                 SelectedVersion::UnversionedDerived { name, .. }
@@ -2986,7 +2979,7 @@ impl<'a> DenseCompiler<'a> {
                 SelectedVersion::Parameter { name, .. } => (1, name.clone()),
                 SelectedVersion::IntervalTable { name, .. } => (2, name.clone()),
             });
-        let mut program = DenseCompiledProgram {
+        DenseCompiledProgram {
             reducing_rules: Vec::new(),
             calculation_period: self.calculation_period,
             selected_versions: self.selected_versions,
@@ -3001,9 +2994,7 @@ impl<'a> DenseCompiler<'a> {
             inline_judgments: self.inline_judgments,
             related_inline_scalars: self.related_inline_scalars,
             related_inline_judgments: self.related_inline_judgments,
-        };
-        program.reducing_rules = program.rules_reducing_over_periods()?;
-        Ok(program)
+        }
     }
 
     /// Compile `name` and the rules it depends on. When compiling defers a
@@ -3105,16 +3096,21 @@ impl<'a> DenseCompiler<'a> {
 
         self.visiting.insert(name.to_string());
         self.related_rules.push(name.to_string());
-        let formulas = compile_formulas(derived, version, |_, source_semantics| -> Compiling<_> {
-            Ok(match source_semantics {
-                DerivedSemantics::Scalar(expr) => {
-                    CompiledSemantics::Scalar(self.compile_scalar_expr(name, expr)?)
-                }
-                DerivedSemantics::Judgment(expr) => {
-                    CompiledSemantics::Judgment(self.compile_judgment_expr(name, expr)?)
-                }
-            })
-        })?;
+        let semantics = compile_formulas(
+            derived,
+            version,
+            CompiledSemantics::Versioned,
+            |_, source_semantics| -> Compiling<_> {
+                Ok(match source_semantics {
+                    DerivedSemantics::Scalar(expr) => {
+                        CompiledSemantics::Scalar(self.compile_scalar_expr(name, expr)?)
+                    }
+                    DerivedSemantics::Judgment(expr) => {
+                        CompiledSemantics::Judgment(self.compile_judgment_expr(name, expr)?)
+                    }
+                })
+            },
+        )?;
         self.related_rules.pop();
         self.visiting.remove(name);
 
@@ -3123,7 +3119,7 @@ impl<'a> DenseCompiler<'a> {
         self.derived.push(CompiledDerived {
             name: derived.name.clone(),
             label,
-            formulas,
+            semantics,
             rounding: derived.rounding,
         });
         self.derived_index.insert(name.to_string(), index);
@@ -3750,7 +3746,7 @@ impl<'a> DenseCompiler<'a> {
                         "unknown related judgment dependency `{name}`"
                     ))
                 })?;
-                inline_formulas(
+                compile_formulas(
                     derived,
                     dense_version(derived, self.calculation_period.as_ref())?,
                     CompiledRelatedJudgmentExpr::Versioned,
@@ -3901,7 +3897,7 @@ impl<'a> DenseCompiler<'a> {
                         "unknown related scalar dependency `{name}`"
                     ))
                 })?;
-                inline_formulas(
+                compile_formulas(
                     derived,
                     dense_version(derived, self.calculation_period.as_ref())?,
                     CompiledRelatedScalarExpr::Versioned,
@@ -4141,7 +4137,7 @@ impl<'a> DenseCompiler<'a> {
                         &dependency.entity,
                     ));
                 }
-                inline_formulas(
+                compile_formulas(
                     dependency,
                     dense_version(dependency, self.calculation_period.as_ref())?,
                     CompiledScalarExpr::Versioned,
@@ -4363,7 +4359,7 @@ impl<'a> DenseCompiler<'a> {
                         &dependency.entity,
                     ));
                 }
-                inline_formulas(
+                compile_formulas(
                     dependency,
                     dense_version(dependency, self.calculation_period.as_ref())?,
                     CompiledJudgmentExpr::Versioned,
@@ -5590,7 +5586,7 @@ impl<'a, N: DenseNum> DenseExecutor<'a, N> {
         let program = self.program;
         let derived = &program.derived[derived_index];
         let (body, live, missing) = derived
-            .formulas
+            .semantics
             .select(program.law_period(self.period), mask);
         let CompiledSemantics::Scalar(expr) = body else {
             return Ok(fail_numeric::<N>(
@@ -5653,7 +5649,7 @@ impl<'a, N: DenseNum> DenseExecutor<'a, N> {
         let program = self.program;
         let derived = &program.derived[derived_index];
         let (body, live, missing) = derived
-            .formulas
+            .semantics
             .select(program.law_period(self.period), mask);
         let CompiledSemantics::Judgment(expr) = body else {
             return Ok(expected_judgment(
@@ -7043,14 +7039,14 @@ impl<'a, N: DenseNum> LifetimeExecutor<'a, N> {
         mut evaluate: impl FnMut(&mut Self, &CompiledSemantics, &RowMask) -> Flow<(T, RowErrors)>,
         column: impl Fn(&T) -> Result<DenseColumn, EvalError>,
     ) -> Flow<(T, RowErrors)> {
-        let check = self.invariant_count_context && derived.formulas.needs_period_check();
+        let check = self.invariant_count_context && derived.semantics.needs_period_check();
         let start = if check { 0 } else { self.reference_period };
         let mut live = mask.clone();
         let mut errors = RowErrors::new();
         let mut columns = Vec::new();
         for index in start..=self.reference_period {
             let period = self.program.law_period(self.period_executors[index].period);
-            let (body, rows, missing) = derived.formulas.select(period, &live);
+            let (body, rows, missing) = derived.semantics.select(period, &live);
             let (value, read) = evaluate(self, body, &rows)?;
             errors.absorb(missing_version_errors(&live, missing.as_ref()));
             errors.absorb(read.within_rule(&derived.label));
@@ -7137,9 +7133,7 @@ impl<'a, N: DenseNum> LifetimeExecutor<'a, N> {
             mask,
             |executor, body, live| match body {
                 CompiledSemantics::Judgment(expr) => executor.eval_judgment(expr, live),
-                CompiledSemantics::Scalar(_) => {
-                    Ok(expected_judgment(executor.row_count, live, &derived.name)?)
-                }
+                _ => Ok(expected_judgment(executor.row_count, live, &derived.name)?),
             },
             |values| {
                 let mut outcomes = row_buffer(values.len())?;
