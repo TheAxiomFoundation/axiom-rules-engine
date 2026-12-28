@@ -104,8 +104,6 @@ pub fn try_execute(
         .map(|query| query.entity_id.clone())
         .collect::<Vec<String>>();
 
-    let mut evaluator = BulkEvaluator::new(program, data, period, entity_ids);
-    let mut results = Vec::with_capacity(queries.len());
     let mut requested = HashSet::new();
     for query in queries {
         for output_reference in &query.outputs {
@@ -116,6 +114,32 @@ pub fn try_execute(
         }
     }
 
+    let dependencies = program.dependencies(&requested, Some(&period));
+    for &name in dependencies.outside.union(&dependencies.reduced) {
+        if program
+            .derived
+            .get(name)
+            .is_some_and(|rule| rule.semantics_at(&period).is_none())
+        {
+            return Ok(FastPathResult::Unsupported {
+                reason: format!("no formula for `{name}` at {}", period.start),
+            });
+        }
+    }
+    for name in dependencies.parameters {
+        if program
+            .parameters
+            .get(name)
+            .is_some_and(|p| !p.versions.iter().any(|v| v.applies_at(period.start)))
+        {
+            return Ok(FastPathResult::Unsupported {
+                reason: format!("no parameter version for `{name}` at {}", period.start),
+            });
+        }
+    }
+
+    let mut evaluator = BulkEvaluator::new(program, data, period, entity_ids);
+    let mut results = Vec::with_capacity(queries.len());
     for output in &requested {
         let derived = evaluator.get_derived(output)?;
         let semantics = derived.semantics_at(&evaluator.period).ok_or_else(|| {

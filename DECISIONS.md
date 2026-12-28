@@ -22,11 +22,13 @@ for periods before its start.
 - Engine v0.1.2 loads a newly compiled artifact. Its explain and bulk-fast paths
   enforce the start date. Its dense compiler refuses the rules, because it
   refuses every derived rule that has `versions`.
-- The dense compiler accepts one version without `effective_to` and checks the
-  start for each execution, also for a rule that it inlines through a relation.
-  It still refuses other versioned rules that it compiles directly. A rule with
-  several versions or an end date that is inlined through a relation still uses
-  its last formula without a date check, as before.
+- Dense accepts one open version directly and still refuses other versioned
+  rules outside relations. It inlines the last listed version through a
+  relation. Before evaluation it checks all rules reachable from the requested
+  outputs, including relation filters and membership tests. No active version
+  gives `MissingDerivedFormulaVersion`. A different active version gives
+  `TypeMismatch`. Bulk-fast hands the whole request to explain if a reachable
+  rule or parameter has no active version.
 - The other parts of #130 (match patterns, unit declarations, refusals of
   ambiguous ranges and defaults) are not on this line.
 

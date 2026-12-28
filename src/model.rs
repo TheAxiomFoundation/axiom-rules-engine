@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use chrono::{Datelike, Duration, NaiveDate};
 use rust_decimal::prelude::ToPrimitive;
@@ -407,6 +407,12 @@ pub struct Derived {
 }
 
 impl Derived {
+    pub(crate) fn compiled_semantics(&self) -> &DerivedSemantics {
+        self.versions
+            .last()
+            .map_or(&self.semantics, |v| &v.semantics)
+    }
+
     pub fn semantics_at(&self, period: &Period) -> Option<&DerivedSemantics> {
         if self.versions.is_empty() {
             return Some(&self.semantics);
@@ -467,7 +473,150 @@ pub struct Program {
     pub derived: HashMap<String, Derived>,
 }
 
+#[derive(Default)]
+pub(crate) struct Dependencies<'a> {
+    pub outside: BTreeSet<&'a str>,
+    pub reduced: BTreeSet<&'a str>,
+    pub parameters: BTreeSet<&'a str>,
+}
+
 impl Program {
+    /// Fast follows the active version. Dense passes None to follow the
+    /// formulas fixed at compilation, then checks dates for each scope.
+    pub(crate) fn dependencies<'a>(
+        &'a self,
+        outputs: impl IntoIterator<Item = &'a String>,
+        period: Option<&Period>,
+    ) -> Dependencies<'a> {
+        use JudgmentExpr as J;
+        use ScalarExpr as S;
+        enum Node<'a> {
+            Rule(&'a str),
+            Relation(&'a str),
+            Scalar(&'a S),
+            Judgment(&'a J),
+        }
+        use Node::*;
+
+        let mut found = Dependencies::default();
+        let mut relations = HashSet::new();
+        let mut pending: Vec<_> = outputs.into_iter().map(|s| (Rule(s), false)).collect();
+        while let Some((node, reduced)) = pending.pop() {
+            let mut visit = |child| pending.push((child, reduced));
+            match node {
+                Rule(name) => {
+                    let seen = if reduced {
+                        &mut found.reduced
+                    } else {
+                        &mut found.outside
+                    };
+                    if !seen.insert(name) {
+                        continue;
+                    }
+                    let Some(rule) = self.derived.get(name) else {
+                        continue;
+                    };
+                    let semantics = match period {
+                        Some(p) => rule.semantics_at(p),
+                        None => Some(rule.compiled_semantics()),
+                    };
+                    match semantics {
+                        Some(DerivedSemantics::Scalar(s)) => visit(Scalar(s)),
+                        Some(DerivedSemantics::Judgment(j)) => visit(Judgment(j)),
+                        None => {}
+                    }
+                }
+                Relation(name) => {
+                    if relations.insert((name, reduced))
+                        && let Some(d) =
+                            self.relations.get(name).and_then(|r| r.derivation.as_ref())
+                    {
+                        visit(Relation(&d.source_relation));
+                        visit(Judgment(&d.predicate));
+                    }
+                }
+                Judgment(j) => match j {
+                    J::Derived(name) => visit(Rule(name)),
+                    J::RelationMember { relation, .. } => visit(Relation(relation)),
+                    J::And(items) | J::Or(items) => {
+                        for item in items {
+                            visit(Judgment(item));
+                        }
+                    }
+                    J::Not(item) => visit(Judgment(item)),
+                    J::Comparison { left, right, .. } => {
+                        visit(Scalar(left));
+                        visit(Scalar(right));
+                    }
+                },
+                Scalar(s) => match s {
+                    S::Derived(name) => visit(Rule(name)),
+                    S::ParameterLookup { parameter, index } => {
+                        found.parameters.insert(parameter);
+                        visit(Scalar(index));
+                    }
+                    S::Add(items) | S::Min(items) | S::Max(items) => {
+                        for item in items {
+                            visit(Scalar(item));
+                        }
+                    }
+                    S::Sub(a, b)
+                    | S::Mul(a, b)
+                    | S::Div(a, b)
+                    | S::DateAddDays { date: a, days: b }
+                    | S::DaysBetween { from: a, to: b } => {
+                        visit(Scalar(a));
+                        visit(Scalar(b));
+                    }
+                    S::Ceil(x) | S::Floor(x) => visit(Scalar(x)),
+                    S::If {
+                        condition,
+                        then_expr,
+                        else_expr,
+                    } => {
+                        visit(Judgment(condition));
+                        visit(Scalar(then_expr));
+                        visit(Scalar(else_expr));
+                    }
+                    S::CountRelated {
+                        relation,
+                        where_clause,
+                        ..
+                    }
+                    | S::SumRelated {
+                        relation,
+                        where_clause,
+                        ..
+                    } => {
+                        visit(Relation(relation));
+                        if let Some(j) = where_clause {
+                            visit(Judgment(j));
+                        }
+                        if let S::SumRelated {
+                            value: RelatedValueRef::Derived(name),
+                            ..
+                        } = s
+                        {
+                            visit(Rule(name));
+                        }
+                    }
+                    S::OverPeriods { value, n, .. } => {
+                        pending.push((Scalar(value), true));
+                        if let Some(n) = n {
+                            pending.push((Scalar(n), true));
+                        }
+                    }
+                    S::Literal(_)
+                    | S::Input(_)
+                    | S::InputOrElse { .. }
+                    | S::PeriodStart
+                    | S::PeriodEnd => {}
+                },
+            }
+        }
+        found
+    }
+
     pub fn add_unit(&mut self, unit: UnitDef) {
         self.units.insert(unit.name.clone(), unit);
     }

@@ -329,7 +329,7 @@ fn an_untaken_branch_before_the_start_never_gives_a_wrong_value() {
         household_outcomes(&artifact, "2026-06-30", "guarded");
     let refused = Err(("allowance".to_string(), date("2026-06-30")));
     assert_eq!(explain, Ok(Answer::Number(0.0)));
-    assert_eq!(fast, refused);
+    assert_eq!(fast, explain);
     assert_eq!(dense, refused);
     for (path, outcome) in household_outcomes(&artifact, START, "guarded") {
         assert_eq!(outcome, Ok(Answer::Number(0.0)), "{path}");
@@ -748,4 +748,572 @@ rules:
     for (path, outcome) in household_outcomes(&artifact, START, "benefit") {
         assert_eq!(outcome, Ok(expected.clone()), "{path}");
     }
+}
+
+const JUNE: &str = "2026-06-01";
+const MODES: [ExecutionMode; 2] = [ExecutionMode::Explain, ExecutionMode::Fast];
+
+fn query(id: &str, outputs: &[&str]) -> ExecutionQuery {
+    ExecutionQuery {
+        entity_id: id.into(),
+        period: day(JUNE),
+        outputs: outputs.iter().map(|s| s.to_string()).collect(),
+        assessment_date: None,
+    }
+}
+
+fn number(output: &OutputValue) -> f64 {
+    match output {
+        OutputValue::Scalar {
+            value: ScalarValueSpec::Integer { value },
+            ..
+        } => *value as f64,
+        OutputValue::Scalar {
+            value: ScalarValueSpec::Decimal { value },
+            ..
+        } => value.parse().unwrap(),
+        other => panic!("expected number, got {other:?}"),
+    }
+}
+
+fn people(extra: &str) -> CompiledProgramArtifact {
+    compile(&format!(
+        r#"
+format: rulespec/v1
+rules:
+  - name: people
+    kind: data_relation
+    data_relation: {{arity: 2}}
+  - name: eligible
+    kind: derived
+    entity: Person
+    dtype: Judgment
+    versions:
+      - effective_from: 2026-07-01
+        formula: age >= 18
+{extra}"#
+    ))
+}
+
+fn person(age: i64) -> (DatasetSpec, DenseBatchSpec) {
+    let mut data = relation_dataset();
+    data.relations.truncate(1);
+    data.relations[0].name = "people".into();
+    data.inputs
+        .retain(|i| i.entity_id == "person-1" && i.name == "age");
+    data.inputs[0].value = ScalarValueSpec::Integer { value: age };
+    let batch = DenseBatchSpec {
+        row_count: 1,
+        inputs: HashMap::new(),
+        relations: HashMap::from([(
+            DenseRelationKey {
+                name: "people".into(),
+                current_slot: 1,
+                related_slot: 0,
+            },
+            DenseRelationBatchSpec {
+                offsets: vec![0, 1],
+                inputs: HashMap::from([("age".into(), DenseColumn::Integer(vec![age]))]),
+            },
+        )]),
+    };
+    (data, batch)
+}
+
+fn missing(name: &str) -> Outcome {
+    Err((name.into(), date(JUNE)))
+}
+
+#[test]
+fn mixed_households_fall_back_before_column_evaluation() {
+    let a = people(
+        r#"
+  - name: count
+    kind: derived
+    entity: Household
+    dtype: Integer
+    versions: [{effective_from: 2025-01-01, formula: "count_where(people, eligible)"}]
+  - name: constant
+    kind: derived
+    entity: Household
+    dtype: Integer
+    versions: [{effective_from: 2025-01-01, formula: "7"}]
+"#,
+    );
+    let (data, mut batch) = person(40);
+    for mode in MODES {
+        let r = execute_request(ExecutionRequest {
+            mode,
+            program: a.program.clone(),
+            dataset: data.clone(),
+            queries: vec![query("empty", &["count"]), query(HOUSEHOLD, &["constant"])],
+        })
+        .unwrap();
+        assert_eq!(r.metadata.actual_mode, ExecutionMode::Explain);
+        assert_eq!(number(&r.results[0].outputs["count"]), 0.);
+        assert_eq!(number(&r.results[1].outputs["constant"]), 7.);
+    }
+    batch.row_count = 2;
+    batch.relations.values_mut().next().unwrap().offsets = vec![0, 0, 1];
+    assert_eq!(
+        dense(&a, "Household", &batch, JUNE, "count"),
+        missing("eligible")
+    );
+}
+
+#[test]
+fn untaken_arms_and_boolean_operands_are_checked_before_period_end() {
+    let a = compile(&format!(
+        r#"{HOUSEHOLD_RULES}
+  - name: other
+    kind: derived
+    entity: Household
+    dtype: Integer
+    versions:
+      - effective_from: 2025-01-01
+        formula: |-
+          if income > 1: 7
+          else: allowance
+  - name: either
+    kind: derived
+    entity: Household
+    dtype: Judgment
+    versions: [{{effective_from: 2025-01-01, formula: "1 < 2 or qualifies"}}]
+  - name: both
+    kind: derived
+    entity: Household
+    dtype: Judgment
+    versions: [{{effective_from: 2025-01-01, formula: "1 > 2 and qualifies"}}]
+  - name: last_day
+    kind: derived
+    entity: Household
+    dtype: Date
+    versions: [{{effective_from: 2025-01-01, formula: period_end}}]
+"#
+    ));
+    for (output, name, answer) in [
+        ("other", "allowance", Answer::Number(7.)),
+        ("both", "qualifies", Answer::Holds(false)),
+        ("either", "qualifies", Answer::Holds(true)),
+    ] {
+        for mode in MODES {
+            assert_eq!(
+                generic(&a, mode, &income_dataset(), JUNE, output),
+                Ok(answer.clone())
+            );
+        }
+        assert_eq!(
+            dense(&a, "Household", &income_batch(), JUNE, output),
+            missing(name)
+        );
+    }
+    let plan = DenseCompiledProgram::from_artifact(&a, Some("Household")).unwrap();
+    let q = query(HOUSEHOLD, &["both", "guarded", "either", "last_day"]);
+    for _ in 0..20 {
+        for mode in MODES {
+            let r = execute_request(ExecutionRequest {
+                mode,
+                program: a.program.clone(),
+                dataset: income_dataset(),
+                queries: vec![q.clone()],
+            })
+            .unwrap();
+            assert_eq!(number(&r.results[0].outputs["guarded"]), 0.);
+            assert_eq!(r.results[0].outputs.len(), 4);
+            if r.metadata.requested_mode == ExecutionMode::Fast {
+                assert!(r.metadata.fallback_reason.unwrap().contains("allowance"));
+            }
+        }
+        assert_eq!(
+            missing_version(
+                plan.execute(&model_day(JUNE), income_batch(), &q.outputs)
+                    .unwrap_err()
+            ),
+            ("allowance".into(), date(JUNE))
+        );
+    }
+}
+
+#[test]
+fn excluded_person_does_not_need_a_future_grant() {
+    let a = people(
+        r#"
+  - name: included
+    kind: derived
+    entity: Person
+    dtype: Judgment
+    versions: [{effective_from: 2025-01-01, formula: age < 18}]
+  - name: grant
+    kind: derived
+    entity: Person
+    dtype: Integer
+    versions: [{effective_from: 2026-07-01, formula: "10"}]
+  - name: total
+    kind: derived
+    entity: Household
+    dtype: Integer
+    versions: [{effective_from: 2025-01-01, formula: "sum_where(people, grant, included)"}]
+"#,
+    );
+    let (data, batch) = person(40);
+    for mode in MODES {
+        assert_eq!(
+            generic(&a, mode, &data, JUNE, "total"),
+            Ok(Answer::Number(0.))
+        );
+    }
+    assert_eq!(
+        dense(&a, "Household", &batch, JUNE, "total"),
+        missing("grant")
+    );
+}
+
+#[test]
+fn membership_follows_the_other_relations_filter() {
+    let a = people(
+        r#"
+  - name: approved
+    kind: derived_relation
+    derived_relation: {arity: 2, source_relation: people, slot_entities: [Person, Household]}
+    versions: [{effective_from: 2025-01-01, formula: people and eligible}]
+  - name: selected
+    kind: derived_relation
+    derived_relation: {arity: 2, source_relation: people, slot_entities: [Person, Household]}
+    versions: [{effective_from: 2025-01-01, formula: people and approved}]
+  - name: count
+    kind: derived
+    entity: Household
+    dtype: Integer
+    versions: [{effective_from: 2025-01-01, formula: len(selected)}]
+"#,
+    );
+    let (adult, batch) = person(40);
+    let (child, august_batch) = person(10);
+    for mode in MODES {
+        assert_eq!(
+            generic(&a, mode.clone(), &adult, JUNE, "count"),
+            missing("eligible")
+        );
+        assert_eq!(
+            generic(&a, mode, &child, "2026-08-01", "count"),
+            Ok(Answer::Number(0.))
+        );
+    }
+    assert_eq!(
+        dense(&a, "Household", &batch, JUNE, "count"),
+        missing("eligible")
+    );
+    // Known limit: dense treats even membership in another relation as true.
+    assert_eq!(
+        dense(&a, "Household", &august_batch, "2026-08-01", "count"),
+        Ok(Answer::Number(1.))
+    );
+}
+
+#[test]
+fn rounded_filter_reaches_the_future_judgment() {
+    let a = people(
+        r#"
+  - name: amount
+    kind: derived
+    entity: Person
+    dtype: Money
+    unit: USD
+    rounding: half_up
+    versions: [{effective_from: 2025-01-01, formula: 1 / 3}]
+  - name: matches
+    kind: derived
+    entity: Person
+    dtype: Judgment
+    versions: [{effective_from: 2025-01-01, formula: amount <= 0.33 and eligible}]
+  - name: alternative
+    kind: derived
+    entity: Person
+    dtype: Judgment
+    versions: [{effective_from: 2025-01-01, formula: age > 1 or eligible}]
+  - name: count
+    kind: derived
+    entity: Household
+    dtype: Integer
+    versions: [{effective_from: 2025-01-01, formula: "count_where(people, matches)"}]
+  - name: other
+    kind: derived
+    entity: Household
+    dtype: Integer
+    versions: [{effective_from: 2025-01-01, formula: "count_where(people, alternative)"}]
+  - name: total
+    kind: derived
+    entity: Household
+    dtype: Decimal
+    versions: [{effective_from: 2025-01-01, formula: sum(people.amount)}]
+"#,
+    );
+    let (data, batch) = person(40);
+    for mode in MODES {
+        assert_eq!(
+            generic(&a, mode.clone(), &data, JUNE, "count"),
+            missing("eligible")
+        );
+        assert_eq!(
+            generic(&a, mode, &data, JUNE, "other"),
+            Ok(Answer::Number(1.))
+        );
+    }
+    for output in ["count", "other"] {
+        assert_eq!(
+            dense(&a, "Household", &batch, JUNE, output),
+            missing("eligible")
+        );
+    }
+    // Known limits when all rules apply: inlined values lose their rounding.
+    let august = "2026-08-01";
+    assert_eq!(
+        generic(&a, ExecutionMode::Explain, &data, august, "count"),
+        Ok(Answer::Number(1.))
+    );
+    assert_eq!(
+        generic(&a, ExecutionMode::Fast, &data, august, "count"),
+        Ok(Answer::Number(0.))
+    );
+    assert_eq!(
+        dense(&a, "Household", &batch, august, "count"),
+        Ok(Answer::Number(0.))
+    );
+    assert_eq!(
+        generic(&a, ExecutionMode::Explain, &data, august, "total"),
+        Ok(Answer::Number(0.33))
+    );
+    let plan = DenseCompiledProgram::from_artifact(&a, Some("Household")).unwrap();
+    let r = plan
+        .execute(&model_day(august), batch, &["total".into()])
+        .unwrap();
+    assert_eq!(dense_answer(&r.outputs["total"]), Answer::Number(1. / 3.));
+}
+
+#[test]
+fn relation_versions_must_match_the_dense_plan() {
+    let a = people(
+        r#"
+  - name: grant
+    kind: derived
+    entity: Person
+    dtype: Integer
+    versions:
+      - {effective_from: 2025-01-01, effective_to: 2025-12-31, formula: "10"}
+      - {effective_from: 2027-01-01, formula: "30"}
+  - name: included
+    kind: derived
+    entity: Person
+    dtype: Judgment
+    versions:
+      - {effective_from: 2025-01-01, formula: age > 50}
+      - {effective_from: 2026-01-01, formula: age > 18}
+  - name: total
+    kind: derived
+    entity: Household
+    dtype: Integer
+    versions: [{effective_from: 2025-01-01, formula: sum(people.grant)}]
+  - name: count
+    kind: derived
+    entity: Household
+    dtype: Integer
+    versions: [{effective_from: 2025-01-01, formula: "count_where(people, included)"}]
+"#,
+    );
+    let (data, batch) = person(40);
+    let early = "2025-06-01";
+    let late = "2027-06-01";
+    for mode in MODES {
+        for (on, output, expected) in [
+            (early, "total", Ok(Answer::Number(10.))),
+            (JUNE, "total", missing("grant")),
+            (late, "total", Ok(Answer::Number(30.))),
+            (early, "count", Ok(Answer::Number(0.))),
+            (JUNE, "count", Ok(Answer::Number(1.))),
+        ] {
+            assert_eq!(generic(&a, mode.clone(), &data, on, output), expected);
+        }
+    }
+    let plan = DenseCompiledProgram::from_artifact(&a, Some("Household")).unwrap();
+    for (output, name) in [("total", "grant"), ("count", "included")] {
+        let err = plan
+            .execute(&model_day(early), batch.clone(), &[output.into()])
+            .unwrap_err();
+        assert!(
+            matches!(err, EvalError::TypeMismatch(msg) if msg==format!("versioned derived formulas in `{name}`; use generic API execution"))
+        );
+    }
+    assert_eq!(
+        dense(&a, "Household", &batch, JUNE, "total"),
+        missing("grant")
+    );
+    assert_eq!(
+        dense(&a, "Household", &batch, late, "total"),
+        Ok(Answer::Number(30.))
+    );
+    assert_eq!(
+        dense(&a, "Household", &batch, JUNE, "count"),
+        Ok(Answer::Number(1.))
+    );
+}
+
+#[test]
+fn only_active_and_reachable_formulas_affect_fast_mode() {
+    let a = compile(&format!(
+        r#"{HOUSEHOLD_RULES}
+  - name: old_amount
+    kind: derived
+    entity: Household
+    dtype: Integer
+    versions: [{{effective_from: 2025-01-01, effective_to: 2025-12-31, formula: "10"}}]
+  - name: new_amount
+    kind: derived
+    entity: Household
+    dtype: Integer
+    versions: [{{effective_from: 2026-01-01, formula: "30"}}]
+  - name: benefit
+    kind: derived
+    entity: Household
+    dtype: Integer
+    versions:
+      - {{effective_from: 2025-01-01, formula: old_amount}}
+      - {{effective_from: 2026-01-01, formula: new_amount}}
+"#
+    ));
+    for (artifact, output, expected) in [
+        (a, "benefit", 30.),
+        (compile(HOUSEHOLD_RULES), "always", 51.),
+    ] {
+        let mut q = query(HOUSEHOLD, &[output]);
+        q.period = day("2026-01-01");
+        let r = execute_request(ExecutionRequest {
+            mode: ExecutionMode::Fast,
+            program: artifact.program,
+            dataset: income_dataset(),
+            queries: vec![q],
+        })
+        .unwrap();
+        assert_eq!(r.metadata.actual_mode, ExecutionMode::Fast);
+        assert_eq!(r.metadata.fallback_reason, None);
+        assert_eq!(number(&r.results[0].outputs[output]), expected);
+    }
+    for (_, result) in household_outcomes(&compile(HOUSEHOLD_RULES), JUNE, "always") {
+        assert_eq!(result, Ok(Answer::Number(51.)));
+    }
+}
+
+#[test]
+fn lifetime_checks_both_paths_and_top_n() {
+    let a = compile(
+        r#"
+format: rulespec/v1
+rules:
+  - name: rate
+    kind: derived
+    entity: Household
+    dtype: Integer
+    versions: [{effective_from: 2026-07-01, formula: "1"}]
+  - name: total
+    kind: derived
+    entity: Household
+    dtype: Integer
+    versions: [{effective_from: 2025-01-01, formula: "rate * sum_over_periods(income * rate)"}]
+  - name: best
+    kind: derived
+    entity: Household
+    dtype: Integer
+    versions: [{effective_from: 2025-01-01, formula: "sum_top_n_over_periods(income, rate)"}]
+"#,
+    );
+    let plan = DenseCompiledProgram::from_artifact(&a, Some("Household")).unwrap();
+    let periods = [model_day(JUNE), model_day(START)];
+    for output in ["total", "best"] {
+        for run in [
+            DenseCompiledProgram::execute_lifetime,
+            DenseCompiledProgram::execute_lifetime_f64,
+        ] {
+            let err = run(
+                &plan,
+                &periods,
+                vec![income_batch(), income_batch()],
+                &[output.into()],
+            )
+            .unwrap_err();
+            assert_eq!(missing_version(err), ("rate".into(), date(JUNE)));
+        }
+    }
+}
+
+#[test]
+fn plain_parameter_in_an_untaken_arm_causes_fallback() {
+    let a = compile(
+        r#"
+format: rulespec/v1
+rules:
+  - name: rate
+    kind: parameter
+    dtype: Integer
+    versions: [{effective_from: 2026-07-01, formula: "7"}]
+  - name: guarded
+    kind: derived
+    entity: Household
+    dtype: Integer
+    versions:
+      - effective_from: 2025-01-01
+        formula: |-
+          if income > 100: rate
+          else: 0
+  - name: last_day
+    kind: derived
+    entity: Household
+    dtype: Date
+    versions: [{effective_from: 2025-01-01, formula: period_end}]
+"#,
+    );
+    for mode in MODES {
+        for outputs in [vec!["guarded"], vec!["guarded", "last_day"]] {
+            let r = execute_request(ExecutionRequest {
+                mode: mode.clone(),
+                program: a.program.clone(),
+                dataset: income_dataset(),
+                queries: vec![query(HOUSEHOLD, &outputs)],
+            })
+            .unwrap();
+            assert_eq!(number(&r.results[0].outputs["guarded"]), 0.);
+            assert_eq!(r.results[0].outputs.len(), outputs.len());
+            if mode == ExecutionMode::Fast {
+                assert!(r.metadata.fallback_reason.unwrap().contains("parameter"));
+            }
+        }
+    }
+}
+
+#[test]
+fn crossing_the_start_date_does_not_activate_a_rule() {
+    let a = compile(HOUSEHOLD_RULES);
+    let mut q = query(HOUSEHOLD, &["allowance"]);
+    q.period = day("2026-06-25");
+    q.period.end = date("2026-07-05");
+    let expected = ("allowance".into(), q.period.start);
+    for mode in MODES {
+        let err = execute_request(ExecutionRequest {
+            mode,
+            program: a.program.clone(),
+            dataset: income_dataset(),
+            queries: vec![q.clone()],
+        })
+        .unwrap_err();
+        let ApiError::Eval(error) = err else {
+            panic!("{err:?}")
+        };
+        assert_eq!(missing_version(error), expected);
+    }
+    let plan = DenseCompiledProgram::from_artifact(&a, Some("Household")).unwrap();
+    assert_eq!(
+        missing_version(
+            plan.execute(&q.period.to_model().unwrap(), income_batch(), &q.outputs)
+                .unwrap_err()
+        ),
+        expected
+    );
 }
