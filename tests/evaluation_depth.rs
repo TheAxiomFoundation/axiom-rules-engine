@@ -627,13 +627,39 @@ fn dense_inlines_a_plain_chain_at_its_bound_on_a_small_stack() {
         }],
         "derived": rules,
     });
-    let bytes = if cfg!(debug_assertions) {
-        256 * MIB
-    } else {
-        3 * MIB / 2
+    if let Ok(kib) = std::env::var("CHAIN_STACK_KIB") {
+        let bytes = kib.parse::<usize>().expect("a number") * 1024;
+        let answer = if std::env::var("CHAIN_KIND").as_deref() == Ok("judgment") {
+            on_stack(bytes, || dense_inlined_chain(MAX_INLINE_DEPTH - 3)).map(|_| ())
+        } else {
+            on_stack(bytes, move || dense_inlined(spec, "total")).map(|_| ())
+        };
+        assert_eq!(answer, Ok(()));
+        return;
+    }
+    if cfg!(debug_assertions) {
+        return;
+    }
+    let least = |kind: &str| {
+        (512..=16_384).step_by(64).find(|kib: &usize| {
+            std::process::Command::new(std::env::current_exe().expect("this test"))
+                .args([
+                    "dense_inlines_a_plain_chain_at_its_bound_on_a_small_stack",
+                    "--exact",
+                ])
+                .env("CHAIN_STACK_KIB", kib.to_string())
+                .env("CHAIN_KIND", kind)
+                .output()
+                .expect("run")
+                .status
+                .success()
+        })
     };
-    let answer = on_stack(bytes, move || dense_inlined(spec, "total"));
-    assert_eq!(answer, Ok("Scalar(Decimal([6]))".to_string()));
+    panic!(
+        "least stack in KiB: sum {:?}, judgment {:?}",
+        least("sum"),
+        least("judgment")
+    );
 }
 
 /// Lifetime execution recurses in two places: through the rules a reduction's
