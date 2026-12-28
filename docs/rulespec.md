@@ -100,10 +100,12 @@ without `effective_to`, so that is no overlap; if the later one has an end, the
 open one applies again after it. Declarations of one parameter that the compiler
 merges may overlap where they hold the same values.
 
-Explain and bulk-fast execution honor bounded derived versions directly. The
-standalone `DenseCompiledProgram` compiler continues to reject every versioned
-derived formula, including a single bounded version; callers using that surface
-must use generic execution until dated-derived dense compilation is added.
+Explain, bulk-fast and dense execution all honor bounded derived versions.
+Callers can compile a `DenseCompiledProgram` once and run it for different
+periods. Each version of a reached rule must be supported by dense. An
+absent input column matters only to rows that read it, but each batch must
+supply the relations used across all versions. A calculation lifetime plan
+compiles only the version in force at the calculation period's start.
 
 RuleSpec files must not use top-level `relations:`. Runtime predicates are
 normal rule records:

@@ -102,12 +102,15 @@ including one reached through a rule or derived relation, causes a compile
 error naming both reductions. A match fallback's subject counts as a read.
 The labels printed when no pattern matches do not.
 
-Without a calculation period, a rule with multiple versions or a single
-end-bounded version still requires generic execution. For a v2 root rule,
-the nesting check follows the formula selected at the calculation start.
+V1 compiles every version of each reached rule and checks all of them for
+nested reductions and unsupported expressions. The versions of one rule
+must agree on whether they reduce over periods, directly or through another
+rule. V2 compiles and checks only the version selected at the calculation start.
 
 For a reduction-bearing count, bare inputs and parameter lookups outside its
-inner reductions must be invariant across observation contexts. A parameter
+inner reductions must be invariant across observation contexts. In v1, a
+rule with several versions read there must also give the same value at every
+observation, or the row fails with `OverPeriodsTopNPeriodVarying`. A parameter
 inside an inner reduction retains its observation context. V2 applies its fixed
 calculation-law selection in both places. A varying outer parameter is refused
 even when its variation cancels elsewhere in the count expression. Ordinary
@@ -122,12 +125,12 @@ not count actual covered months or prove that periods are complete years.
 See [calendar unit conversion](calendar-unit-conversion.md) for the numeric
 contract and partial-year/floating execution limits.
 
-The dense plan's commencement check now runs for **every supplied period**, as
-it does for scalar execution. A history predating any compiled formula's
-commencement fails. This restriction does not introduce separate determination
-date semantics or make pre-commencement histories executable under later law.
-Versioned or end-bounded derived formulas unsupported by the dense compiler
-remain unsupported. Every requested output must contain an over-periods
+V1 selects the version with the latest start in force on the first day of
+each observation inside a reduction. Outside reductions it uses the last
+supplied period, subject to the count check above. Both bounds are inclusive.
+If no version applies, only rows that reach the rule fail with
+`MissingDerivedFormulaVersion` for the rule and that day.
+Every requested output must contain an over-periods
 reduction. JSON v1 refuses relation contexts only when a requested output reaches
 them.
 

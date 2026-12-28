@@ -778,7 +778,7 @@ COMPILE_REFUSALS = {
         "dense compilation does not yet support where-clause predicates"
     ),
     "count_where(member_of_household, mixed_rule)": (
-        "dense compilation does not yet support versioned inlined derived formulas"
+        "dense compilation does not yet support where-clause predicates"
     ),
 }
 COMPILED_CASES = [

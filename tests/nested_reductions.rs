@@ -270,7 +270,7 @@ fn fallback_labels_are_inert_but_subjects_and_comparisons_are_reads() {
 }
 
 #[test]
-fn bounded_version_needs_a_calculation_period_in_either_order() {
+fn bounded_version_reports_nested_reduction_in_either_order() {
     let mut source = artifact(&[PEAK, ("total", "sum_over_periods(peak)")]);
     let peak = source
         .program
@@ -287,7 +287,7 @@ fn bounded_version_needs_a_calculation_period_in_either_order() {
             &outputs.map(String::from),
         );
         assert!(
-            matches!(result, Err(DenseCompileError::Unsupported(ref message)) if message.contains("versioned derived formulas in `peak`")),
+            matches!(result, Err(DenseCompileError::NestedOverPeriods { through: Some(ref name), .. }) if name == "peak"),
             "{outputs:?}: {:?}",
             result.err()
         );
