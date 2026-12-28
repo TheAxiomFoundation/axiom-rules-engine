@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 import warnings
+from collections.abc import Iterable
 from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
-from typing import Any, Iterable, Literal
+from typing import Any, Literal
 
 import numpy as np
 from pydantic import TypeAdapter
@@ -12,18 +13,28 @@ from pydantic import TypeAdapter
 from .models import IntervalTableOverride
 
 try:
-    from axiom_rules_engine_dense import CompiledDenseProgram as NativeCompiledDenseProgram
+    from axiom_rules_engine_dense import (
+        CompiledDenseProgram as NativeCompiledDenseProgram,
+    )
 except ImportError:  # pragma: no cover - exercised only when the extension is missing
     NativeCompiledDenseProgram = None
 
 
 @dataclass(frozen=True)
 class DenseRelationSchema:
+    """One relation read by the program.
+
+    ``nested_in`` is the outer batch's key (the base key for a derived
+    relation), or ``None`` for a relation owned by the root rows. The outer
+    schema comes first. Each outer batch has its own set of inner keys.
+    """
+
     key: str
     name: str
     current_slot: int
     related_slot: int
     related_inputs: tuple[str, ...]
+    nested_in: str | None = None
 
 
 @dataclass(frozen=True)
@@ -49,8 +60,8 @@ class DerivedMetadata:
 class DenseRelationBatch:
     """One relation's rows for a batch.
 
-    Root row ``r``'s related rows are ``offsets[r]:offsets[r + 1]`` of every
-    column in ``inputs``. ``offsets`` has one entry per root row plus one,
+    Owner row ``r``'s related rows are ``offsets[r]:offsets[r + 1]`` of every
+    column in ``inputs``. ``offsets`` has one entry per owner plus one,
     starts at 0 and never decreases; its last entry is the related row count,
     which every column in ``inputs`` must have, whether or not the program
     reads it.
@@ -60,14 +71,21 @@ class DenseRelationBatch:
     ``inputs`` is empty (for example a ``len`` over the relation, or a filter
     that reads only the current entity), because nothing else confirms the
     offsets. It is the caller's assertion, not a check: count the related rows
-    the offsets index, one per root and member pair (a related entity two roots
+    the offsets index, one per owner and member pair (a related entity two owners
     share counts twice), independently of the offsets, rather than copying
     ``offsets[-1]``.
+
+    Top-level owners are the root rows. Supply inner batches by key in
+    ``nested`` on the outer base batch. Their owners are all the outer related
+    rows in batch order, before filtering. Repeat a shared person's inner rows
+    for each occurrence. The engine cannot detect a wrong order. Inner batches
+    do not confirm the outer row count.
     """
 
     offsets: np.ndarray
     inputs: dict[str, np.ndarray]
     related_row_count: int | None = None
+    nested: dict[str, DenseRelationBatch] | None = None
 
 
 PinNumber = int | Decimal | str
@@ -118,6 +136,7 @@ def _prepare_relations(
                 name: np.asarray(values) for name, values in batch.inputs.items()
             },
             "related_row_count": batch.related_row_count,
+            "nested": _prepare_relations(batch.nested) if batch.nested else None,
         }
         for key, batch in relations.items()
     }
@@ -136,7 +155,7 @@ class CompiledDenseProgram:
         entity: str | None = None,
         outputs: Iterable[str] | None = None,
         interval_table_overrides: Iterable[IntervalTableOverride] = (),
-    ) -> "CompiledDenseProgram":
+    ) -> CompiledDenseProgram:
         """Compile a RuleSpec module for dense execution.
 
         Without ``outputs``, this compiles every rule of the root entity that
@@ -191,7 +210,7 @@ class CompiledDenseProgram:
         entity: str | None = None,
         outputs: Iterable[str] | None = None,
         interval_table_overrides: Iterable[IntervalTableOverride] = (),
-    ) -> "CompiledDenseProgram":
+    ) -> CompiledDenseProgram:
         """Compile an originless composition emitted by axiom-compose.
 
         ``entity``, ``outputs`` and ``interval_table_overrides`` are as for
@@ -222,7 +241,7 @@ class CompiledDenseProgram:
         accept_artifact_format: Literal[2] | None = None,
         outputs: Iterable[str] | None = None,
         interval_table_overrides: Iterable[IntervalTableOverride] = (),
-    ) -> "CompiledDenseProgram":
+    ) -> CompiledDenseProgram:
         """Load a compiled artifact (``compile``'s output) for dense execution.
 
         The artifact must be format 3. ``accept_artifact_format=2`` also loads
@@ -299,6 +318,7 @@ class CompiledDenseProgram:
                 current_slot=item.current_slot,
                 related_slot=item.related_slot,
                 related_inputs=tuple(item.related_inputs),
+                nested_in=item.nested_in,
             )
             for item in self._native.relations()
         ]
@@ -345,11 +365,11 @@ class CompiledDenseProgram:
         true/false parameter can't be pinned to a value of its own kind.
 
         ``row_count`` states how many root rows the batch has. It must agree
-        with every supplied root column and with each relation's offsets, and
+        with every supplied root column and with each top-level relation's offsets, and
         must be given when nothing else gives the count: when the program
         reads no relation and no root input column is supplied (an input-free
         program, or one called without its root inputs). Without it, the first
-        supplied root input column gives the count, else the first relation's
+        supplied root input column gives the count, else the first top-level relation's
         offsets; when neither does, this raises ``ValueError`` naming the
         program's root inputs. It never defaults to zero rows.
         """
