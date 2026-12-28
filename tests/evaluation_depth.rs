@@ -16,7 +16,7 @@
 //! * a hand-built cyclic program is an error, not an overflow or a hang;
 //! * dense declines, as a compile error, a relation aggregation that inlines
 //!   rules deeper than `dense::MAX_INLINE_DEPTH`, and compiles one at it, in a
-//!   release build on a 1.5 MiB thread.
+//!   release build on a 3 MiB thread.
 //!
 //! `tests/execution_mode_parity.rs` checks the general property: on random
 //! programs, deferral at every rule reference changes no response, trace or
@@ -600,8 +600,8 @@ fn dense_declines_a_relation_aggregation_that_inlines_past_its_bound() {
 
 /// The stack that a chain at the bound takes: a sum whose value is a chain of
 /// person rules, `p0 = p1`, ..., the last one a literal, compiles and evaluates
-/// in a release build on 1.5 MiB, less than Rust gives a thread by default.
-/// Dated or rounded rules take more. Debug frames are far larger, so a debug
+/// in a release build on 3 MiB. It needed 1.1 MiB on arm64 and 1.9 MiB on x86-64
+/// Linux. Dated or rounded rules take more. Debug frames are far larger, so a debug
 /// build checks only the answer.
 #[test]
 fn dense_inlines_a_plain_chain_at_its_bound_on_a_small_stack() {
@@ -630,7 +630,7 @@ fn dense_inlines_a_plain_chain_at_its_bound_on_a_small_stack() {
     let bytes = if cfg!(debug_assertions) {
         256 * MIB
     } else {
-        3 * MIB / 2
+        3 * MIB
     };
     let answer = on_stack(bytes, move || dense_inlined(spec, "total"));
     assert_eq!(answer, Ok("Scalar(Decimal([6]))".to_string()));

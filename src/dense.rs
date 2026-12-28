@@ -2848,8 +2848,9 @@ struct DenseCompiler<'a> {
 /// of the program alone, so every build and host declines the same programs.
 /// It also caps the stack inlining uses: in a release build for arm64, measured
 /// chains at the bound needed between 0.7 and 2.1 MiB to compile and evaluate,
-/// most when their rules are dated and round. Other targets can need more, and
-/// debug frames are far larger.
+/// most when their rules are dated and round. Other targets need more: a plain
+/// chain took 1.1 MiB there and 1.9 MiB on x86-64 Linux. Debug frames are far
+/// larger.
 pub const MAX_INLINE_DEPTH: usize = 512;
 
 /// Why compiling a rule stopped: an error, or a dependency deferred to the
