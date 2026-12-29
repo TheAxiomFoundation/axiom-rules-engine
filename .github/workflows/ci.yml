@@ -14,20 +14,30 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  rust:
-    name: Rust build + tests
+  rust-default:
+    name: Rust tests (default)
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - &rust-checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
 
-      - name: Install Rust toolchain
+      - &linux-toolchain
+        name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9 # stable
         with:
           toolchain: stable
           components: rustfmt, clippy
 
-      - name: Cache cargo registry and build
+      # Keep the old Linux key. Only the widest feature set on main saves
+      # debug dependencies. Each job builds the engine with its own HEAD stamp.
+      - &linux-debug-cache
+        name: Cache cargo registry and build
         uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        with:
+          shared-key: rust
+          cache-workspace-crates: "false"
+          save-if: ${{ github.ref == 'refs/heads/main' && github.job == 'rust-units' }}
 
       - name: cargo build
         run: cargo build --verbose
@@ -48,8 +58,18 @@ jobs:
           --test composed_compile
           --verbose
 
+      # Enabling schema can mask a failure in the default build.
       - name: cargo test
         run: cargo test --verbose
+
+  rust-schema:
+    name: Rust tests (schema)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - *rust-checkout
+      - *linux-toolchain
+      - *linux-debug-cache
 
       # Schema generation lives behind the non-default `schema` feature so
       # pure-runtime consumers stay lean. These tests regenerate the published
@@ -60,6 +80,15 @@ jobs:
       - name: cargo test (schema feature)
         run: cargo test --features schema --verbose
 
+  rust-units:
+    name: Rust tests (schema + unit-derivation)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - *rust-checkout
+      - *linux-toolchain
+      - *linux-debug-cache
+
       # The unit-derivation prototype (stage 2, src/unit_derivation) and its
       # stage-3 aggregation layer sit behind the non-default `unit-derivation`
       # feature, and so do their tests: the module's unit tests, the exact NZ
@@ -69,10 +98,25 @@ jobs:
       - name: cargo test (schema + unit-derivation features)
         run: cargo test --features "schema unit-derivation" --verbose
 
+  rust-release:
+    name: Rust release build + stack tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - *rust-checkout
+      - *linux-toolchain
+
+      # Release dependencies use the separate job ID key, also saved only on main.
+      - name: Cache cargo registry and build
+        uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        with:
+          cache-workspace-crates: "false"
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
       - name: cargo build --release
         run: cargo build --release --verbose
 
-      # The other test steps build in debug, whose frames are several times
+      # The other Rust jobs test in debug, whose frames are several times
       # larger. These tests state their stack figures for a release build:
       # a formula at the bound, and deep chains of rules, compile and
       # evaluate in every mode on a 1 MiB thread. Only a release run checks
@@ -95,20 +139,47 @@ jobs:
       - name: cargo check (python-ext)
         run: cargo check --manifest-path python-ext/Cargo.toml --verbose
 
-  rust-macos:
-    name: Rust build + tests (macOS)
-    runs-on: macos-latest
+  rust:
+    name: Rust build + tests
+    needs: [rust-default, rust-schema, rust-units, rust-release]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Require all four Linux jobs to succeed
+        env:
+          DEFAULT: ${{ needs.rust-default.result }}
+          SCHEMA: ${{ needs.rust-schema.result }}
+          UNITS: ${{ needs.rust-units.result }}
+          RELEASE: ${{ needs.rust-release.result }}
+        run: |
+          echo "default=$DEFAULT schema=$SCHEMA units=$UNITS release=$RELEASE"
+          [[ "$DEFAULT" == success && "$SCHEMA" == success &&
+             "$UNITS" == success && "$RELEASE" == success ]]
 
-      - name: Install Rust toolchain
+  rust-macos-default:
+    name: Rust tests + release build (macOS, default)
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - *rust-checkout
+
+      - &macos-toolchain
+        name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9 # stable
         with:
           toolchain: stable
           components: rustfmt
 
-      - name: Cache cargo registry and build
+      # Keep one macOS cache. The default job builds both debug and release
+      # dependencies, and the job with the two feature sets only restores.
+      - &macos-cache
+        name: Cache cargo registry and build
         uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        with:
+          shared-key: rust-macos
+          cache-workspace-crates: "false"
+          save-if: ${{ github.ref == 'refs/heads/main' && github.job == 'rust-macos-default' }}
 
       - name: cargo build
         run: cargo build --verbose
@@ -126,12 +197,6 @@ jobs:
       - name: cargo test
         run: cargo test --verbose
 
-      - name: cargo test (schema feature)
-        run: cargo test --features schema --verbose
-
-      - name: cargo test (schema + unit-derivation features)
-        run: cargo test --features "schema unit-derivation" --verbose
-
       - name: cargo build --release
         run: cargo build --release --verbose
 
@@ -146,6 +211,37 @@ jobs:
 
       - name: cargo check (python-ext)
         run: cargo check --manifest-path python-ext/Cargo.toml --verbose
+
+  # Pair the two shortest runs to stay within two macOS runners.
+  rust-macos-features:
+    name: Rust tests (macOS, schema with and without unit-derivation)
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - *rust-checkout
+      - *macos-toolchain
+      - *macos-cache
+
+      - name: cargo test (schema feature)
+        run: cargo test --features schema --verbose
+
+      - name: cargo test (schema + unit-derivation features)
+        run: cargo test --features "schema unit-derivation" --verbose
+
+  rust-macos:
+    name: Rust build + tests (macOS)
+    needs: [rust-macos-default, rust-macos-features]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require both macOS jobs to succeed
+        env:
+          DEFAULT: ${{ needs.rust-macos-default.result }}
+          FEATURES: ${{ needs.rust-macos-features.result }}
+        run: |
+          echo "default=$DEFAULT features=$FEATURES"
+          [[ "$DEFAULT" == success && "$FEATURES" == success ]]
 
   python-ext-macos:
     name: PyO3 extension build (macOS)
@@ -236,7 +332,6 @@ jobs:
   python:
     name: Python package tests
     runs-on: ubuntu-latest
-    needs: rust
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
 
@@ -274,7 +369,6 @@ jobs:
   python-313:
     name: Python package tests (3.13)
     runs-on: ubuntu-latest
-    needs: rust
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
 
